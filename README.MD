@@ -1,6 +1,6 @@
 # MeCode
 
-从零实现的 Python 编程智能体学习项目，使用 DeepSeek，支持 OpenAI Chat Completions 和 Anthropic Messages 两种兼容协议。
+从零实现的 Python 编程智能体学习项目，支持 OpenAI Chat Completions 和 Anthropic Messages 两种兼容协议。
 
 ## 当前功能
 
