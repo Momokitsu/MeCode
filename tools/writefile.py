@@ -1,0 +1,72 @@
+'''
+写文件工具:
+用 Path(path) 创建路径对象，检查绝对路径，不符合时抛出 ValueError。
+把内容编码为 UTF-8, 缺少的父目录时创建，写入后并取得它返回的实际字节数。
+返回包含字节数和路径的确认文字。文件操作异常向外抛，由下一步的包装函数转换成 ToolResult。
+
+执行:
+检查 path、`content` 都存在。
+检查两者都是字符串，空字符串 content 允许通过。
+调用 write_file(path, content)。
+捕获 (OSError, ValueError)，返回 is_error=True 的 ToolResult；成功则把确认文字放进 ToolResult.content。
+'''
+
+from pathlib import Path
+from conversation import ToolResult
+
+def write_file(path: str, content: str) -> str:
+    '''
+        path: 目标文件的绝对路径。
+        content: 要写入的完整文本。已有文件会被覆盖，空字符串会清空文件。
+        返回: 确认文字，例如 成功写入 6 字节到 E:\Dev\MeCode\note.txt。
+    '''
+    target: Path = Path(path)
+    if not target.is_absolute():
+        raise ValueError("文件路径必须为绝对路径")
+
+    data = content.encode("utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    bytes_written = target.write_bytes(data)
+
+    return f"成功写入 {bytes_written} 字节到 {target}"
+
+
+def _run_write_file(arguments: dict[str, object]) -> ToolResult:
+    if "path" not in arguments:
+        return ToolResult(content="缺少参数 path", is_error=True)
+    if "content" not in arguments:
+        return ToolResult(content="缺少参数 content", is_error=True)
+    
+    path = arguments["path"]
+    content = arguments["content"]
+
+    if type(path) is not str:
+        return ToolResult(content="参数 path 需为字符串", is_error=True)
+    if type(content) is not str:
+        return ToolResult(content="参数 content 需为字符串", is_error=True)
+
+    try:
+        ret = write_file(path, content)
+    except (OSError, ValueError) as exc:
+        return ToolResult(content=str(exc), is_error=True)
+
+    return ToolResult(content=ret)
+
+# 名称、描述、参数和执行入口在工具模块内一起维护。
+TOOL = {
+    "name": "write_file",
+    "description": "将完整文本以 UTF-8 写入绝对路径，自动创建父目录。已有文件会被覆盖，空内容会清空文件。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+            },
+            "content": {
+                "type": "string",
+            },
+        },
+        "required": ['path', 'content'],
+    },
+    "execute": _run_write_file,
+}

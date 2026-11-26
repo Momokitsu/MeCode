@@ -1,0 +1,99 @@
+"""编辑 UTF-8 文本文件，原文必须唯一匹配。"""
+
+import os
+from pathlib import Path
+from stat import S_IMODE
+from tempfile import NamedTemporaryFile
+
+from conversation import ToolResult
+
+
+def edit_file(path: str, old_string: str, new_string: str) -> str:
+    """替换唯一的原文，返回确认文字和修改位置附近的行号。空新文本表示删除。"""
+    target = Path(path)
+    if not target.is_absolute():
+        raise ValueError("文件路径必须为绝对路径")
+    if not old_string:
+        raise ValueError("old_string 不能为空")
+
+    # 解析文件链接后再替换，编辑的是链接指向的文件。
+    target = target.resolve(strict=True)
+    original = target.read_bytes()
+    if b"\x00" in original[:512]:
+        raise ValueError("不支持编辑二进制文件")
+    content = original.decode("utf-8")
+
+    # 每次向前移动一个字符，重叠的匹配也计入，例如 aaa 中有两处 aa。
+    count = 0
+    position = content.find(old_string)
+    first_match = position
+    while position != -1:
+        count += 1
+        position = content.find(old_string, position + 1)
+    if count == 0:
+        raise ValueError("未找到 old_string，请先读取文件确认原文")
+    if count > 1:
+        raise ValueError(f"old_string 出现 {count} 次，请提供更多上下文使其唯一")
+
+    # 按字节读写，保留原文件的换行符。先编码完成，避免编码错误时改动文件。
+    updated = content.replace(old_string, new_string, 1)
+    data = updated.encode("utf-8")
+    mode = S_IMODE(target.stat().st_mode)
+    temporary_path = None
+    try:
+        # 临时文件与目标放在同一个目录，写完并关闭后再原子替换目标。
+        # 即使临时写入失败，原文件也不会被截断为半份内容。
+        with NamedTemporaryFile(dir=target.parent, prefix=".mecode-edit-", delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+        temporary_path.chmod(mode)
+        os.replace(temporary_path, target)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+    line_index = content.count("\n", 0, first_match)
+    lines = updated.splitlines()
+    start = max(0, line_index - 2)
+    preview = "\n".join(
+        f"{index + 1}\t{line}" for index, line in enumerate(lines[start:line_index + 3], start=start)
+    )
+    return f"成功替换 1 处内容到 {target}\n{preview}".rstrip("\n")
+
+
+def _run_edit_file(arguments: dict[str, object]) -> ToolResult:
+    # 三个字段都是必填字符串，只有 new_string 允许为空。
+    for name in ("path", "old_string", "new_string"):
+        if name not in arguments:
+            return ToolResult(content=f"缺少参数 {name}", is_error=True)
+        if type(arguments[name]) is not str:
+            return ToolResult(content=f"参数 {name} 需为字符串", is_error=True)
+
+    try:
+        result = edit_file(arguments["path"], arguments["old_string"], arguments["new_string"])
+    except (OSError, ValueError) as exc:
+        return ToolResult(content=str(exc), is_error=True)
+    return ToolResult(content=result)
+
+# 名称、描述、参数和执行入口在工具模块内一起维护。
+TOOL = {
+    "name": "edit_file",
+    "description": "编辑已有 UTF-8 文本文件。path 必须为绝对路径，old_string 必须非空且唯一匹配，建议先读取文件取得准确原文。new_string 为空表示删除。返回确认信息和附近带行号的文本。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+            },
+            "old_string": {
+                "type": "string",
+                "minLength": 1,
+            },
+            "new_string": {
+                "type": "string",
+            },
+        },
+        "required": ['path', 'old_string', 'new_string'],
+    },
+    "execute": _run_edit_file,
+}
