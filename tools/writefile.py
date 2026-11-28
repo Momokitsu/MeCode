@@ -13,6 +13,7 @@
 
 from pathlib import Path
 from conversation import ToolResult
+from cancellation import CancellationToken
 
 def write_file(path: str, content: str) -> str:
     '''
@@ -31,7 +32,7 @@ def write_file(path: str, content: str) -> str:
     return f"成功写入 {bytes_written} 字节到 {target}"
 
 
-def _run_write_file(arguments: dict[str, object]) -> ToolResult:
+def _run_write_file(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
     if "path" not in arguments:
         return ToolResult(content="缺少参数 path", is_error=True)
     if "content" not in arguments:
@@ -69,4 +70,5 @@ TOOL = {
         "required": ['path', 'content'],
     },
     "execute": _run_write_file,
+    "is_concurrency_safe": False,
 }

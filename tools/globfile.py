@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from conversation import ToolResult
+from cancellation import CancellationToken
 from config import PROJECT_ROOT, SKIP_DIRS
 
 
@@ -49,7 +50,7 @@ def glob_files(pattern: str, path: str | None = None) -> str:
     return "\n".join(paths)
 
 
-def _run_glob(arguments: dict[str, object]) -> ToolResult:
+def _run_glob(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
     if "pattern" not in arguments:
         return ToolResult(content="缺少参数 pattern", is_error=True)
     pattern = arguments["pattern"]
@@ -82,4 +83,5 @@ TOOL = {
         "required": ['pattern'],
     },
     "execute": _run_glob,
+    "is_concurrency_safe": True,
 }

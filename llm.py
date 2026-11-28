@@ -5,6 +5,7 @@ from collections.abc import Generator, Iterator
 from typing import Literal
 from httpx2 import ReadTimeout, TransportError
 from conversation import TextDelta, StreamEnd, ToolCall, ToolResult
+from cancellation import CancellationToken
 
 from openai import APIConnectionError as OpenAIAPIConnectionError, APIError as OpenAIAPIError, APITimeoutError as OpenAIAPITimeoutError, AuthenticationError as OpenAIAuthenticationError, OpenAI, omit
 from anthropic import APIConnectionError as AnthropicAPIConnectionError, APIError as AnthropicAPIError, APITimeoutError as AnthropicAPITimeoutError, AuthenticationError as AnthropicAuthenticationError, Anthropic
@@ -42,7 +43,11 @@ class OpenAIClient:
         tools: list[dict] | None = None,
         *,
         tool_choice: Literal["none"] | None = None,
+        cancel_token: CancellationToken | None = None
     ) -> Iterator[TextDelta | StreamEnd | ToolCall]:
+        if cancel_token is None:
+            cancel_token = CancellationToken()
+        
         finish_reason = None
         has_text = False
         prompt_tokens = None    
@@ -51,6 +56,7 @@ class OpenAIClient:
         thinking_content = []
         
         try:
+            cancel_token.raise_if_cancelled()
             with self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
@@ -60,7 +66,15 @@ class OpenAIClient:
                 reasoning_effort="medium",
                 extra_body={"thinking": {"type": "enabled"}}
             ) as stream:
-                for chunk in stream:
+                chunks = iter(stream)
+                while True:
+                    cancel_token.raise_if_cancelled() # 消费者收到上一段正文后取消，就不再读取下一事件
+                    try:
+                        chunk = next(chunks)
+                    except StopIteration:
+                        break
+                    cancel_token.raise_if_cancelled() # 网络等待期间可能收到取消，刚取到的事件应停止处理。
+
                     if chunk.usage:
                         prompt_tokens = chunk.usage.prompt_tokens
                         completion_tokens = chunk.usage.completion_tokens
@@ -101,14 +115,17 @@ class OpenAIClient:
         except OpenAIAuthenticationError as exc:
             raise OpenAIClientError("DeepSeek 认证失败，请检查 DEEPSEEK_API_KEY。") from exc
         except OpenAIAPITimeoutError as exc:
+            cancel_token.raise_if_cancelled()
             raise OpenAIClientError("DeepSeek 请求超时，请重试。") from exc
         except OpenAIAPIConnectionError as exc:
+            cancel_token.raise_if_cancelled()
             raise OpenAIClientError("无法连接 DeepSeek，请检查网络或代理设置。") from exc
         except OpenAIAPIError as exc:
             raise OpenAIClientError("DeepSeek 请求失败。") from exc
 
         # 连接提前关闭也会结束循环，因此要确认服务端发来了 stop。
         # 工具调用成功结束时，服务端发来的结束原因是 tool_calls。
+        cancel_token.raise_if_cancelled()
         if finish_reason == "length":
             raise OpenAIClientError("DeepSeek 回复达到长度上限，本轮回复被截断。")
         if finish_reason not in ("stop", "tool_calls"):
@@ -121,6 +138,7 @@ class OpenAIClient:
                 raise OpenAIClientError("DeepSeek 返回的工具调用缺少 ID 或名称，请重试。")
             for index in sorted(pending_calls):
                 call = pending_calls[index]
+                cancel_token.raise_if_cancelled()
                 yield ToolCall(
                     name=call["name"], arguments_json=call["arguments"], call_id=call["id"]
                 )
@@ -129,7 +147,11 @@ class OpenAIClient:
 
         reasoning_content = "".join(thinking_content)
         
-        yield StreamEnd(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, reasoning_content=reasoning_content)
+        cancel_token.raise_if_cancelled()
+        yield StreamEnd(prompt_tokens=prompt_tokens, 
+                        completion_tokens=completion_tokens, 
+                        reasoning_content=reasoning_content,
+                        stop_reason=finish_reason)
 
 
 class AnthropicClient:
@@ -143,8 +165,17 @@ class AnthropicClient:
                 base_url="https://api.deepseek.com/anthropic",
             )
 
-    def stream_answer(self, messages: list[dict]) -> Iterator[TextDelta | StreamEnd]:
-        _, usage = yield from self.stream_message(messages)
+    def stream_answer(
+        self,
+        messages: list[dict],
+        *,
+        system_prompt: str | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> Iterator[TextDelta | StreamEnd]:
+        # 简便文本入口与 Agent 入口使用同一条系统提示词传递路径。
+        _, usage = yield from self.stream_message(
+            messages, system_prompt=system_prompt, cancel_token=cancel_token
+        )
         yield usage
 
     def stream_message(
@@ -153,8 +184,12 @@ class AnthropicClient:
         *,
         tools: list[dict] | None = None,
         allow_tool_call: bool = True,
+        system_prompt: str | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> Generator[TextDelta, None, tuple[list[dict], StreamEnd]]:
         '''流式产出正文，流正常结束后返回完整的助手内容块与用量。'''
+        if cancel_token is None:
+            cancel_token = CancellationToken()
         finish_reason = None    
         has_text = False        
         prompt_tokens = None    
@@ -165,9 +200,14 @@ class AnthropicClient:
         tool_input_parts: dict[int, list[str]] = {}
 
         try:
+            # 提前取消时不创建请求；AgentCancelled 不转换为协议错误。
+            cancel_token.raise_if_cancelled()
             with self.client.messages.create(
                 model=self.model,
                 messages=messages,
+                # 系统提示词作为请求参数发送，不插入或修改对话历史。
+                # None 表示省略该字段，保留尚未传入提示词的旧调用方式。
+                system=system_prompt if system_prompt is not None else anthropic_omit,
                 stream=True,
                 max_tokens=2048,
                 tools=tools if tools is not None else anthropic_omit,
@@ -175,8 +215,24 @@ class AnthropicClient:
                 # Anthropic SDK 需要 budget_tokens，DeepSeek 只读取思考模式的开关。
                 thinking={"type": "enabled", "budget_tokens": 1024} if tools is not None else anthropic_omit,
             ) as stream:
-                for event in stream:
-                    if event.type == "content_block_start":
+                events = iter(stream)
+                while True:
+                    # 必须先检查再 next，避免在正文 yield 恢复后仍等待下一个事件。
+                    cancel_token.raise_if_cancelled()
+                    try:
+                        event = next(events)
+                    except StopIteration:
+                        break
+                    # next 等待期间也可能收到取消信号，丢弃此时取到的事件。
+                    cancel_token.raise_if_cancelled()
+                    if event.type == "message_start":
+                        # 标准事件在开始时提供输入用量，包含缓存命中和缓存创建部分。
+                        usage = event.message.usage
+                        if usage.input_tokens is not None:
+                            prompt_tokens = usage.input_tokens + (usage.cache_read_input_tokens or 0) + (usage.cache_creation_input_tokens or 0)
+                        completion_tokens = usage.output_tokens
+
+                    elif event.type == "content_block_start":
                         block = event.content_block.to_dict()
                         content_blocks[event.index] = block
                         open_blocks.add(event.index)
@@ -204,7 +260,7 @@ class AnthropicClient:
                             if delta.type == "thinking_delta":
                                 block["thinking"] += delta.thinking
                             else:
-                                block["signature"] = delta.signature
+                                block["signature"] += delta.signature
 
                     elif event.type == "content_block_stop":
                         open_blocks.discard(event.index)
@@ -213,19 +269,26 @@ class AnthropicClient:
                         finish_reason = event.delta.stop_reason
                         if event.usage.input_tokens is not None:
                             prompt_tokens = event.usage.input_tokens + (event.usage.cache_read_input_tokens or 0) + (event.usage.cache_creation_input_tokens or 0)
-                        completion_tokens = event.usage.output_tokens
+                        # 兼容结束事件补充输入用量；缺失的字段不覆盖已取得的值。
+                        if event.usage.output_tokens is not None:
+                            completion_tokens = event.usage.output_tokens
 
                     elif event.type == "message_stop": #	标记服务端已发送结束事件。
                         saw_message_stop = True
         except AnthropicAuthenticationError as exc:
             raise AnthropicClientError("DeepSeek 认证失败，请检查 DEEPSEEK_API_KEY。") from exc
         except (AnthropicAPITimeoutError, ReadTimeout) as exc:
+            # 网络等待结束时若已有取消请求，按取消退出，而不是报告超时。
+            cancel_token.raise_if_cancelled()
             raise AnthropicClientError("DeepSeek 请求超时，请重试。") from exc
         except (AnthropicAPIConnectionError, TransportError) as exc:
+            cancel_token.raise_if_cancelled()
             raise AnthropicClientError("无法连接 DeepSeek，请检查网络或代理设置。") from exc
         except AnthropicAPIError as exc:
             raise AnthropicClientError("DeepSeek 请求失败。") from exc
 
+        # 同步迭代正常结束时也检查一次；离开 with 后流资源已经关闭。
+        cancel_token.raise_if_cancelled()
         # 连接提前关闭也会结束循环，因此要确认服务端发来了 stop。
         if finish_reason == "max_tokens":
             raise AnthropicClientError("DeepSeek 回复达到长度上限，本轮回复被截断。")
@@ -259,7 +322,9 @@ class AnthropicClient:
         elif not has_text:
             raise AnthropicClientError("DeepSeek 未返回文本回复，可以重试本轮问题。")
 
-        return content, StreamEnd(prompt_tokens, completion_tokens)
+        return content, StreamEnd(
+            prompt_tokens, completion_tokens, stop_reason=finish_reason
+        )
 
 
 def create_client(api_key: str | None, protocol="openai") -> OpenAIClient | AnthropicClient:

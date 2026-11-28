@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 from conversation import ToolResult
+from cancellation import CancellationToken
 from config import PROJECT_ROOT, SKIP_DIRS
 
 
@@ -98,7 +99,7 @@ def grep(pattern: str, path: str | None = None, include: str = "**/*") -> str:
     return "\n".join(results)
 
 
-def _run_grep(arguments: dict[str, object]) -> ToolResult:
+def _run_grep(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
     if "pattern" not in arguments:
         return ToolResult(content="缺少参数 pattern", is_error=True)
 
@@ -141,4 +142,5 @@ TOOL = {
         "required": ['pattern'],
     },
     "execute": _run_grep,
+    "is_concurrency_safe": True,
 }

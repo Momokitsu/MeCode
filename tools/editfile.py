@@ -6,6 +6,7 @@ from stat import S_IMODE
 from tempfile import NamedTemporaryFile
 
 from conversation import ToolResult
+from cancellation import CancellationToken
 
 
 def edit_file(path: str, old_string: str, new_string: str) -> str:
@@ -61,7 +62,7 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
     return f"成功替换 1 处内容到 {target}\n{preview}".rstrip("\n")
 
 
-def _run_edit_file(arguments: dict[str, object]) -> ToolResult:
+def _run_edit_file(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
     # 三个字段都是必填字符串，只有 new_string 允许为空。
     for name in ("path", "old_string", "new_string"):
         if name not in arguments:
@@ -96,4 +97,5 @@ TOOL = {
         "required": ['path', 'old_string', 'new_string'],
     },
     "execute": _run_edit_file,
+    "is_concurrency_safe": False,
 }

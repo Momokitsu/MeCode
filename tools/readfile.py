@@ -17,6 +17,7 @@ from pathlib import Path
 from itertools import islice
 
 from conversation import ToolResult
+from cancellation import CancellationToken
 
 
 def read_file(path: str, offset: int = 0, limit: int = 200) -> str:
@@ -54,7 +55,7 @@ def read_file(path: str, offset: int = 0, limit: int = 200) -> str:
     return "\n".join(numbered)
 
 
-def _run_read_file(arguments: dict[str, object]) -> ToolResult:
+def _run_read_file(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
     if "path" not in arguments:
         return ToolResult(content="缺少参数 path", is_error=True)
 
@@ -100,4 +101,5 @@ TOOL = {
         "required": ['path'],
     },
     "execute": _run_read_file,
+    "is_concurrency_safe": True,
 }
