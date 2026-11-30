@@ -35,12 +35,13 @@ from conversation import (
     AgentMode,
     IterationStarted,
     LoopComplete,
-    StreamEnd,
     TextDelta,
     TokenUsage,
     ToolExecuted,
     ToolStarted,
     UsageUpdated,
+    UsageAccumulator,
+    UsageReport,
 )
 
 
@@ -68,7 +69,7 @@ class TerminalUI:
         self._output = create_output() if interactive and supports_prompt else None
         self._console = Console() if self._output is not None else None
         # 请求失败时 show_reply 不会返回，入口仍可读取最近一次完整请求的累计用量。
-        self.last_usage = TokenUsage(None, None)
+        self.last_usage = UsageAccumulator().snapshot()
 
     def show_banner(self) -> None:
         if self._output is None:
@@ -150,18 +151,17 @@ class TerminalUI:
     def show_reply(
         self,
         user_text: str,
-        events: Iterator[AgentEvent | StreamEnd],
+        events: Iterator[AgentEvent],
         *,
         cancel_token: CancellationToken | None = None,
-    ) -> tuple[str, TokenUsage]:
+    ) -> tuple[str, UsageReport]:
         """显示循环事件，返回最终答复和累计用量；异常继续向调用方传播。"""
         self.begin_reply(user_text)
         # 每次请求重新收集正文，避免把中间操作说明拼进最终答复。
         parts: list[str] = []
         display_parts: list[str] = []
         answer = ""
-        agent_mode = False
-        self.last_usage = TokenUsage(None, None)
+        self.last_usage = UsageAccumulator().snapshot()
         live = None
         if self._console is not None:
             live = Live(
@@ -197,17 +197,12 @@ class TerminalUI:
                 for event in events:
                     if isinstance(event, IterationStarted):
                         flush_display()
-                        agent_mode = True
                         parts.clear()
                         self._show_status(f"第 {event.iteration}/{event.max_iterations} 次请求")
                         continue
                     if isinstance(event, UsageUpdated):
                         # 此处接收的已经是累计值，UI 不再相加。
                         self.last_usage = event.usage
-                        continue
-                    if isinstance(event, StreamEnd):
-                        # 迁移期间兼容 main.py 的旧回合函数。
-                        self.last_usage = TokenUsage(event.prompt_tokens, event.completion_tokens)
                         continue
                     if isinstance(event, ToolStarted):
                         flush_display()
@@ -257,8 +252,6 @@ class TerminalUI:
                     # 出错时也保留已收到的正文，便于用户查看中断位置。
                     flush_display()
 
-        if not agent_mode:
-            answer = "".join(parts)
         return answer, self.last_usage
 
     @contextmanager
@@ -351,13 +344,26 @@ class TerminalUI:
             self._console.print(Panel(Text(body, tab_size=4), title=Text(title)))
             self._console.print()
 
-    def show_usage(self, tokens: TokenUsage | StreamEnd, *, partial: bool = False) -> None:
-        prompt_usage = "未知" if tokens.prompt_tokens is None else f"{tokens.prompt_tokens} tokens"
-        completion_usage = "未知" if tokens.completion_tokens is None else f"{tokens.completion_tokens} tokens"
-        usage = f"输入: {prompt_usage}，输出: {completion_usage}"
-        if partial:
+    def show_usage(self, report: UsageReport, *, partial: bool = False) -> None:
+        def format_count(total: int | None, received: int | None) -> str:
+            if total is not None:
+                return f"{total} tokens"
+            if received is not None:
+                return f"未知（已收到统计：{received} tokens）"
+            return "未知"
+
+        # 入口明确标记失败时，已完成请求的累计值也不能冒充整轮消耗。
+        total = TokenUsage(None, None, None, None) if partial else report.total
+        received = report.received
+        usage = (
+            f"输入: {format_count(total.prompt_tokens, received.prompt_tokens)}，"
+            f"输出: {format_count(total.completion_tokens, received.completion_tokens)}\n"
+            f"缓存命中: {format_count(total.cache_hit_tokens, received.cache_hit_tokens)}，"
+            f"未命中: {format_count(total.cache_miss_tokens, received.cache_miss_tokens)}"
+        )
+        if partial or report.partial:
             # 失败请求可能没有返回统计，不把已完成请求的用量说成整轮总消耗。
-            usage = f"已收到的用量统计（可能不含失败请求）· {usage}"
+            usage = f"用量统计不完整（可能不含失败或中断请求的全部消耗）\n{usage}"
         if self._output is None:
             print(f"\n{usage}")
             return

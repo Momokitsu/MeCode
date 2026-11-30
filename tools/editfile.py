@@ -79,19 +79,29 @@ def _run_edit_file(arguments: dict[str, object], cancel_token: CancellationToken
 # 名称、描述、参数和执行入口在工具模块内一起维护。
 TOOL = {
     "name": "edit_file",
-    "description": "编辑已有 UTF-8 文本文件。path 必须为绝对路径，old_string 必须非空且唯一匹配，建议先读取文件取得准确原文。new_string 为空表示删除。返回确认信息和附近带行号的文本。",
+    "description": (
+        "对已有 UTF-8 文本文件执行一次精确替换，path 必须为绝对文件路径。"
+        "修改前先使用 read_file 获取相关原文；old_string 不包含工具显示的行号。"
+        "old_string 必须非空且在文件中唯一匹配，多处匹配时应提供更多上下文。"
+        "new_string 为空表示删除匹配内容。"
+        "局部修改优先使用本工具，而不是覆盖整个文件或使用 bash 的 sed。"
+        "返回修改确认和附近带行号的文本。"
+    ),
     "input_schema": {
         "type": "object",
         "properties": {
             "path": {
                 "type": "string",
+                "description": "需要修改的已有文件的绝对路径。"
             },
             "old_string": {
                 "type": "string",
-                "minLength": 1,
+                "description": "需要被替换的精确原文。不能为空，必须在文件中唯一匹配，并保留原文的空格、缩进和换行，不得包含读取工具附加的显示行号。",
+                "minLength": 1
             },
             "new_string": {
                 "type": "string",
+                "description": "用于替换 old_string 的新文本，应包含所需的缩进和换行。允许为空字符串，表示删除匹配的原文。"
             },
         },
         "required": ['path', 'old_string', 'new_string'],

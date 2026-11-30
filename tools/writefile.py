@@ -56,15 +56,22 @@ def _run_write_file(arguments: dict[str, object], cancel_token: CancellationToke
 # 名称、描述、参数和执行入口在工具模块内一起维护。
 TOOL = {
     "name": "write_file",
-    "description": "将完整文本以 UTF-8 写入绝对路径，自动创建父目录。已有文件会被覆盖，空内容会清空文件。",
+    "description": (
+        "新建文件或将完整文本以 UTF-8 写入指定绝对路径，自动创建缺失的父目录。"
+        "已有文件会被完整覆盖，空 content 会清空文件；本工具不是追加写入。"
+        "适用于新建文件或明确需要的完整写入，局部修改已有文件优先使用 edit_file。"
+        "返回实际写入的字节数和目标路径。"
+    ),
     "input_schema": {
         "type": "object",
         "properties": {
             "path": {
                 "type": "string",
+                "description": "目标文件的绝对路径。若父目录不存在，将自动创建所需的父目录。"
             },
             "content": {
                 "type": "string",
+                "description": "要写入文件的完整文本内容。若文件已存在，将覆盖原有内容。传入空字符串将创建空文件或清空已有文件。"
             },
         },
         "required": ['path', 'content'],

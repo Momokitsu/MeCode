@@ -4,7 +4,7 @@ import json
 from collections.abc import Generator, Iterator
 from typing import Literal
 from httpx2 import ReadTimeout, TransportError
-from conversation import TextDelta, StreamEnd, ToolCall, ToolResult
+from conversation import TextDelta, StreamEnd, ToolCall, RequestUsageTracker, TokenUsage
 from cancellation import CancellationToken
 
 from openai import APIConnectionError as OpenAIAPIConnectionError, APIError as OpenAIAPIError, APITimeoutError as OpenAIAPITimeoutError, AuthenticationError as OpenAIAuthenticationError, OpenAI, omit
@@ -43,15 +43,16 @@ class OpenAIClient:
         tools: list[dict] | None = None,
         *,
         tool_choice: Literal["none"] | None = None,
-        cancel_token: CancellationToken | None = None
+        cancel_token: CancellationToken | None = None,
+        usage_tracker: RequestUsageTracker | None = None,
     ) -> Iterator[TextDelta | StreamEnd | ToolCall]:
         if cancel_token is None:
             cancel_token = CancellationToken()
+        if usage_tracker is None:
+            usage_tracker = RequestUsageTracker()
         
         finish_reason = None
         has_text = False
-        prompt_tokens = None    
-        completion_tokens = None
         pending_calls: dict[int, dict[str, str]] = {}
         thinking_content = []
         
@@ -76,8 +77,19 @@ class OpenAIClient:
                     cancel_token.raise_if_cancelled() # 网络等待期间可能收到取消，刚取到的事件应停止处理。
 
                     if chunk.usage:
-                        prompt_tokens = chunk.usage.prompt_tokens
-                        completion_tokens = chunk.usage.completion_tokens
+                        usage_tracker.observe(
+                            TokenUsage(
+                                prompt_tokens=chunk.usage.prompt_tokens,
+                                completion_tokens=chunk.usage.completion_tokens,
+                                cache_hit_tokens=getattr(
+                                    chunk.usage, "prompt_cache_hit_tokens", None
+                                ),
+                                cache_miss_tokens=getattr(
+                                    chunk.usage, "prompt_cache_miss_tokens", None
+                                )
+                            ),
+                            final=True
+                        )
 
                     if not chunk.choices:
                         continue
@@ -148,10 +160,15 @@ class OpenAIClient:
         reasoning_content = "".join(thinking_content)
         
         cancel_token.raise_if_cancelled()
-        yield StreamEnd(prompt_tokens=prompt_tokens, 
-                        completion_tokens=completion_tokens, 
-                        reasoning_content=reasoning_content,
-                        stop_reason=finish_reason)
+        snapshot = usage_tracker.snapshot()
+        yield StreamEnd(
+            prompt_tokens=snapshot.prompt_tokens,
+            completion_tokens=snapshot.completion_tokens,
+            reasoning_content=reasoning_content,
+            stop_reason=finish_reason,
+            cache_hit_tokens=snapshot.cache_hit_tokens,
+            cache_miss_tokens=snapshot.cache_miss_tokens,
+        )
 
 
 class AnthropicClient:
@@ -165,19 +182,6 @@ class AnthropicClient:
                 base_url="https://api.deepseek.com/anthropic",
             )
 
-    def stream_answer(
-        self,
-        messages: list[dict],
-        *,
-        system_prompt: str | None = None,
-        cancel_token: CancellationToken | None = None,
-    ) -> Iterator[TextDelta | StreamEnd]:
-        # 简便文本入口与 Agent 入口使用同一条系统提示词传递路径。
-        _, usage = yield from self.stream_message(
-            messages, system_prompt=system_prompt, cancel_token=cancel_token
-        )
-        yield usage
-
     def stream_message(
         self,
         messages: list[dict],
@@ -186,14 +190,43 @@ class AnthropicClient:
         allow_tool_call: bool = True,
         system_prompt: str | None = None,
         cancel_token: CancellationToken | None = None,
+        usage_tracker: RequestUsageTracker | None = None,
     ) -> Generator[TextDelta, None, tuple[list[dict], StreamEnd]]:
         '''流式产出正文，流正常结束后返回完整的助手内容块与用量。'''
         if cancel_token is None:
             cancel_token = CancellationToken()
+        if usage_tracker is None:
+            usage_tracker = RequestUsageTracker()
         finish_reason = None    
         has_text = False        
-        prompt_tokens = None    
-        completion_tokens = None
+        # 保存协议原始字段，结束事件只覆盖非空值，不与开始事件相加。
+        raw_usage: dict[str, int | None] = {
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_input_tokens": None,
+            "cache_creation_input_tokens": None,
+        }
+
+        def observe_usage(usage: object, *, final: bool = False) -> None:
+            for name in raw_usage:
+                value = getattr(usage, name, None)
+                if value is not None:
+                    raw_usage[name] = value
+
+            miss = None
+            if raw_usage["input_tokens"] is not None and raw_usage["cache_creation_input_tokens"] is not None:
+                miss = raw_usage["input_tokens"] + raw_usage["cache_creation_input_tokens"]
+            hit = raw_usage["cache_read_input_tokens"]
+            total = miss + hit if miss is not None and hit is not None else None
+            # 缺失仍为未知；共享 tracker 使断流、取消后的统计仍可被 Agent 读取。
+            usage_tracker.observe(TokenUsage(
+                prompt_tokens=total,
+                completion_tokens=raw_usage["output_tokens"],
+                cache_hit_tokens=hit,
+                cache_miss_tokens=miss,
+            # start 中的输出 0 只是当时快照；结束事件缺少输出统计时不能视为最终用量。
+            ), final=final and getattr(usage, "output_tokens", None) is not None)
+
         saw_message_stop = False
         content_blocks: dict[int, dict] = {}
         open_blocks: set[int] = set()
@@ -227,10 +260,7 @@ class AnthropicClient:
                     cancel_token.raise_if_cancelled()
                     if event.type == "message_start":
                         # 标准事件在开始时提供输入用量，包含缓存命中和缓存创建部分。
-                        usage = event.message.usage
-                        if usage.input_tokens is not None:
-                            prompt_tokens = usage.input_tokens + (usage.cache_read_input_tokens or 0) + (usage.cache_creation_input_tokens or 0)
-                        completion_tokens = usage.output_tokens
+                        observe_usage(event.message.usage)
 
                     elif event.type == "content_block_start":
                         block = event.content_block.to_dict()
@@ -266,12 +296,10 @@ class AnthropicClient:
                         open_blocks.discard(event.index)
 
                     elif event.type == "message_delta":
-                        finish_reason = event.delta.stop_reason
-                        if event.usage.input_tokens is not None:
-                            prompt_tokens = event.usage.input_tokens + (event.usage.cache_read_input_tokens or 0) + (event.usage.cache_creation_input_tokens or 0)
+                        if event.delta.stop_reason is not None:
+                            finish_reason = event.delta.stop_reason
                         # 兼容结束事件补充输入用量；缺失的字段不覆盖已取得的值。
-                        if event.usage.output_tokens is not None:
-                            completion_tokens = event.usage.output_tokens
+                        observe_usage(event.usage, final=event.delta.stop_reason is not None)
 
                     elif event.type == "message_stop": #	标记服务端已发送结束事件。
                         saw_message_stop = True
@@ -322,8 +350,12 @@ class AnthropicClient:
         elif not has_text:
             raise AnthropicClientError("DeepSeek 未返回文本回复，可以重试本轮问题。")
 
+        snapshot = usage_tracker.snapshot()
         return content, StreamEnd(
-            prompt_tokens, completion_tokens, stop_reason=finish_reason
+            snapshot.prompt_tokens, snapshot.completion_tokens,
+            stop_reason=finish_reason,
+            cache_hit_tokens=snapshot.cache_hit_tokens,
+            cache_miss_tokens=snapshot.cache_miss_tokens,
         )
 
 

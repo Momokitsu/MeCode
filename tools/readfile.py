@@ -80,20 +80,30 @@ def _run_read_file(arguments: dict[str, object], cancel_token: CancellationToken
 # 名称、描述、参数和执行入口在工具模块内一起维护。
 TOOL = {
     "name": "read_file",
-    "description": "读取 UTF-8 文本文件，返回带原始行号的内容。path 必须是绝对路径。",
+    "description": (
+        "读取已有 UTF-8 文本文件，返回带原始行号的内容。"
+        "阅读文件优先使用本工具，而不是 bash 的 cat/head/tail。"
+        "path 必须为绝对文件路径。默认跳过 0 行、最多读取 200 行，"
+        "大文件使用 offset 和 limit 读取所需范围。"
+        "编辑已有文件前先读取相关原文。"
+        "返回的行号用于定位，不属于文件原文。"
+    ),
     "input_schema": {
         "type": "object",
         "properties": {
             "path": {
                 "type": "string",
+                "description": "要读取的已有 UTF-8 文本文件的绝对路径。",
             },
             "offset": {
                 "type": "integer",
+                "description": "从文件开头跳过的行数。0 从第 1 行开始，10 从第 11 行开始。",
                 "minimum": 0,
                 "default": 0,
             },
             "limit": {
                 "type": "integer",
+                "description": "最多返回的行数，必须大于 0，默认 200。",
                 "minimum": 1,
                 "default": 200,
             },

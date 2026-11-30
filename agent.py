@@ -3,7 +3,7 @@
 
 from collections.abc import Iterator
 
-from config import MAX_ITERATIONS, MAX_CONSECUTIVE_UNKNOWN, MAX_TOOL_WORKERS
+from config import MAX_ITERATIONS, MAX_CONSECUTIVE_UNKNOWN, MAX_TOOL_WORKERS, PROJECT_ROOT
 from conversation import (
     AgentEvent,
     Conversation,
@@ -15,16 +15,16 @@ from conversation import (
     ToolStarted,
     UsageAccumulator,
     UsageUpdated,
-    TokenUsage,
     ToolBatch,
     ToolCall,
-    AgentMode
+    RequestUsageTracker
 )
+from llm import LLMError
 from protocol_adapters import AnthropicAdapter, OpenAIAdapter
 from tools.registry import execute_tool_call, is_tool_concurrency_safe
 from cancellation import AgentCancelled, CancellationToken
 from tool_executor import execute_concurrent_batch
-from prompts import build_system_prompt
+from prompts import build_stable_system_prompt, build_mode_reminder, render_environment_context, detect_environment, assemble_prompt_payload, ModeState
 
 
 class AgentError(Exception):
@@ -37,11 +37,12 @@ def stream_agent_turn(
     user_text: str,
     *,
     tools: list[dict],
+    session_context: tuple[str, ...],
     max_iterations: int = MAX_ITERATIONS,
     max_consecutive_unknown: int = MAX_CONSECUTIVE_UNKNOWN,
     cancel_token: CancellationToken | None = None,
     max_tool_workers: int = MAX_TOOL_WORKERS,
-    mode: AgentMode = AgentMode.DEFAULT
+    mode_state: ModeState,
 ) -> Iterator[AgentEvent]:
     """处理一轮用户输入，持续产生过程事件。"""
     if type(max_iterations) is not int or max_iterations < 1:
@@ -57,8 +58,8 @@ def stream_agent_turn(
     ):
         raise ValueError("max_tool_workers 必须为正整数")
     
-    mode = AgentMode(mode)
-    system_prompt = build_system_prompt(mode)
+    mode = mode_state.mode
+    system_prompt = build_stable_system_prompt()
 
     if cancel_token is None:
         cancel_token = CancellationToken()
@@ -76,18 +77,42 @@ def stream_agent_turn(
     consecutive_unknown = 0 # 未知工具次数
 
     try:
+        cancel_token.raise_if_cancelled()
+        environment = detect_environment(PROJECT_ROOT)
+        request_context = (
+            render_environment_context(environment),
+        )
+
         for iteration in range(1, max_iterations + 1):
             cancel_token.raise_if_cancelled() # 已取消就不开始下一次请求
             yield IterationStarted(iteration, max_iterations)
             cancel_token.raise_if_cancelled() # 消费者收到事件后可能立即取消
-            
+            usage_tracker = RequestUsageTracker()
+
+            mode_request = mode_state.prepare_request()
+            payload = assemble_prompt_payload(
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                session_context=session_context,
+                request_context=(
+                    *request_context, # 本轮环境正文
+                    build_mode_reminder(mode_request),
+                )
+            )
+
+            cancel_token.raise_if_cancelled()
+
+            mode_state.mark_request_started(mode_request)
             requests_started += 1
             request_in_progress = True
             response = yield from adapter.stream_response(
-                messages, tools=tools, system_prompt=system_prompt, cancel_token=cancel_token
+                payload.messages, tools=payload.tools, system_prompt=payload.system_prompt, cancel_token=cancel_token, usage_tracker=usage_tracker
             )
             request_in_progress = False
-            total_usage = usage.add(response.stream_end)
+            mode_state.confirm_response(mode_request)
+            
+            report = usage.add(usage_tracker.snapshot(), final=usage_tracker.final_received)
 
             if response.tool_calls: # 登记 pending_response，并清空 executions
                 pending_response = response
@@ -95,7 +120,7 @@ def stream_agent_turn(
             else: # 将完整助手消息加入 reply_messages。
                 reply_messages.append(response.assistant_message)  
 
-            yield UsageUpdated(total_usage)
+            yield UsageUpdated(report)
             cancel_token.raise_if_cancelled() # 完整响应已登记，工具尚未执行
                 
             if not response.tool_calls:
@@ -185,16 +210,29 @@ def stream_agent_turn(
             usage=usage.snapshot(),
         )
     except AgentCancelled:
-        cancelled_usage = (
-            TokenUsage(None, None)
-            if request_in_progress
-            else usage.snapshot()
-        ) 
+        if request_in_progress:
+            usage.add(
+                usage_tracker.snapshot(),
+                final=usage_tracker.final_received,
+            )
+            request_in_progress = False
+
         yield LoopComplete(
             iterations=requests_started,
             reason="cancelled",
-            usage=cancelled_usage,
+            usage=usage.snapshot(),
         )
+
+    except (LLMError, KeyboardInterrupt):
+        if request_in_progress:
+            report = usage.add(
+                usage_tracker.snapshot(),
+                final=usage_tracker.final_received,
+            )
+            request_in_progress = False
+            yield UsageUpdated(report)
+
+        raise
     finally:
         if pending_response is not None:
             results_by_id = {

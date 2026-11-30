@@ -18,12 +18,6 @@ class Conversation:
         messages.append({"role": "user", "content": user_text})
         return messages
 
-    def record_turn(self, user_text: str, assistant_text: str) -> None:
-        '''
-            收到有效回复后，调用该函数把这一问一答一起存入历史
-        '''
-        self.record_turn_messages(user_text, [{"role": "assistant", "content": assistant_text}])
-
     def record_turn_messages(self, user_text: str, reply_messages: list[dict]) -> None:
         # 保存本轮已配齐的完整消息，将用户问题、助手消息和工具结果按原顺序一起存入历史。
         self._history.extend([{"role": "user", "content": user_text}, *deepcopy(reply_messages)])
@@ -41,6 +35,8 @@ class StreamEnd:
     reasoning_content: str = ""
     # 保存 SDK 的原始结束原因
     stop_reason: str | None = None
+    cache_hit_tokens: int | None = None
+    cache_miss_tokens: int | None = None
 
 
 @dataclass
@@ -76,30 +72,121 @@ class LLMResponse:
 class TokenUsage:
     prompt_tokens: int | None = 0
     completion_tokens: int | None = 0
+    cache_hit_tokens: int | None = 0
+    cache_miss_tokens: int | None = 0
+
+
+@dataclass(frozen=True)
+class UsageReport:
+    total: TokenUsage       # 能确认的整轮总数；对应项有缺失时为 None。
+    received: TokenUsage    # 已经收到的各请求统计快照之和
+    partial: bool           # 是否 统计缺失或尚未取得最终统计
 
 
 @dataclass
 class UsageAccumulator:
     _total: TokenUsage = field(default_factory=TokenUsage) # 保证每个统计器拥有独立的统计对象
+    _received: TokenUsage = field(default_factory=lambda: TokenUsage(None, None, None, None))
+    _partial: bool = False
 
-    def add(self, end: StreamEnd) -> TokenUsage:
-        """累计一次请求的用量，返回新的累计快照。"""
+    def add(self, usage: TokenUsage, *, final: bool) -> UsageReport:
+        """登记一个请求的最终可用统计，每个请求只登记一次。"""
+        def add_total(old: int | None, current: int | None) -> int | None:
+            if not final or old is None or current is None:
+                return None
+            return old + current
+
+        def add_received(old: int | None, current: int | None) -> int | None:
+            if current is None:
+                return old
+            if old is None:
+                return current
+            return old + current
+        
         # 分别累计输入、输出。
-        prompt_tokens = None
-        completion_tokens = None
-        if self._total.prompt_tokens is not None and end.prompt_tokens is not None:
-            prompt_tokens = self._total.prompt_tokens + end.prompt_tokens
-        if self._total.completion_tokens is not None and end.completion_tokens is not None:
-            completion_tokens = self._total.completion_tokens + end.completion_tokens
+        self._total = TokenUsage(
+            prompt_tokens=add_total(self._total.prompt_tokens, usage.prompt_tokens),
+            completion_tokens=add_total(self._total.completion_tokens, usage.completion_tokens),
+            cache_hit_tokens=add_total(self._total.cache_hit_tokens, usage.cache_hit_tokens),
+            cache_miss_tokens=add_total(self._total.cache_miss_tokens, usage.cache_miss_tokens)
+        )
 
-        new_usage = TokenUsage(prompt_tokens, completion_tokens)
+        self._received = TokenUsage(
+            prompt_tokens=add_received(self._received.prompt_tokens, usage.prompt_tokens),
+            completion_tokens=add_received(self._received.completion_tokens, usage.completion_tokens),
+            cache_hit_tokens=add_received(self._received.cache_hit_tokens, usage.cache_hit_tokens),
+            cache_miss_tokens=add_received(self._received.cache_miss_tokens, usage.cache_miss_tokens)
+        )
 
-        self._total = new_usage
-        return new_usage
+        missing = any(
+            value is None
+            for value in (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cache_hit_tokens,
+                usage.cache_miss_tokens,
+            )
+        )
+        self._partial = self._partial or not final or missing
 
-    def snapshot(self) -> TokenUsage:
+        return self.snapshot()
+
+    def snapshot(self) -> UsageReport:
         """取得当前累计用量，不改变累计状态。"""
-        return self._total
+        return UsageReport(
+            total=self._total,
+            received=self._received,
+            partial=self._partial
+        )
+
+
+@dataclass
+class RequestUsageTracker:
+    # 使用 default_factory，四个字段初始均为 None。
+    usage: TokenUsage = field(
+        default_factory=lambda: TokenUsage(None, None, None, None)
+    )
+    final_received: bool = False
+
+    def observe(
+        self,
+        usage: TokenUsage,
+        *,
+        final: bool = False,
+    ) -> None:
+        """合并本请求的最新统计，非空字段覆盖旧值，不相加。"""
+        old = self.usage
+
+        self.usage = TokenUsage(
+            prompt_tokens=(
+                usage.prompt_tokens
+                if usage.prompt_tokens is not None
+                else old.prompt_tokens
+            ),
+            completion_tokens=(
+                usage.completion_tokens
+                if usage.completion_tokens is not None
+                else old.completion_tokens
+            ),
+            cache_hit_tokens=(
+                usage.cache_hit_tokens
+                if usage.cache_hit_tokens is not None
+                else old.cache_hit_tokens
+            ),
+            cache_miss_tokens=(
+                usage.cache_miss_tokens
+                if usage.cache_miss_tokens is not None
+                else old.cache_miss_tokens
+            )
+        )
+
+        self.final_received = self.final_received or final
+            
+    
+    def snapshot(self) -> TokenUsage:
+        """取得当前不可变统计快照。"""
+        return self.usage
+        
 
 
 @dataclass
@@ -115,14 +202,14 @@ class ToolStarted:
 
 @dataclass
 class UsageUpdated:
-    usage: TokenUsage
+    usage: UsageReport
 
 
 @dataclass
 class LoopComplete:
     iterations: int
     reason: Literal["completed", "max_iterations", "unknown_tool_limit", "cancelled"]
-    usage: TokenUsage
+    usage: UsageReport
 
 
 AgentEvent = (

@@ -68,16 +68,25 @@ def _run_glob(arguments: dict[str, object], cancel_token: CancellationToken | No
 # 名称、描述、参数和执行入口在工具模块内一起维护。
 TOOL = {
     "name": "glob",
-    "description": "按文件名模式查找文件，例如 **/*.py 递归查找 Python 文件。path 是可选的绝对目录，默认项目根目录。忽略常见依赖和缓存目录，返回按修改时间倒序排列的相对路径，最多 200 个。",
+    "description": (
+        "按文件名模式查找文件，查找文件路径时优先使用本工具。"
+        "pattern 是相对于搜索根目录的模式，例如 **/*.py，不能包含绝对路径或 ..。"
+        "path 为可选的绝对目录路径，省略时搜索项目根目录。"
+        "排除 SKIP_DIRS 中的目录，按修改时间倒序返回最多 200 个文件路径。"
+        "结果路径相对于搜索根目录；传给 read_file 等工具前应转换为绝对路径。"
+        "搜索文件内容应使用 grep。"
+    ),
     "input_schema": {
         "type": "object",
         "properties": {
             "pattern": {
                 "type": "string",
+                "description": "用于匹配文件路径的相对 Glob 模式，支持通配符 *、? 和递归匹配 **。例如 **/*.py。禁止使用绝对路径或包含 .. 路径组件的模式。",
                 "minLength": 1,
             },
             "path": {
                 "type": "string",
+                "description": "执行文件搜索的根目录绝对路径。省略时使用当前项目根目录。"
             },
         },
         "required": ['pattern'],

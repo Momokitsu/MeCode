@@ -124,18 +124,28 @@ def _run_grep(arguments: dict[str, object], cancel_token: CancellationToken | No
 # 名称、描述、参数和执行入口在工具模块内一起维护。
 TOOL = {
     "name": "grep",
-    "description": "用正则表达式搜索 UTF-8 文件内容，返回路径、行号和匹配行。path 为可选的绝对文件或目录路径，默认项目根目录。include 用于目录搜索的文件名过滤。跳过二进制文件和常见缓存、依赖目录，最多返回 100 条匹配。",
+    "description": (
+        "使用 Python 正则表达式搜索 UTF-8 文件内容，返回文件路径、行号和匹配行。"
+        "搜索代码或文本内容时优先使用本工具，定位后可用 read_file 读取周围上下文。"
+        "path 为可选的绝对文件或目录路径，省略时搜索项目根目录。"
+        "目录搜索使用 include 过滤文件名，并排除 SKIP_DIRS 中的目录。"
+        "跳过按当前规则识别的二进制文件，合计最多返回 100 条匹配。"
+        "查找文件名应使用 glob。"
+    ),
     "input_schema": {
         "type": "object",
         "properties": {
             "pattern": {
                 "type": "string",
+                "description": "用于搜索文件内容的 Python 正则表达式。应遵循 Python re 模块的正则表达式语法。"
             },
             "path": {
                 "type": "string",
+                "description": "需要搜索的文件或目录的绝对路径。指定文件时搜索该文件，指定目录时搜索目录中的匹配文件。省略时使用当前项目根目录。"
             },
             "include": {
                 "type": "string",
+                "description": "目录搜索时用于筛选文件的相对 Glob 模式，例如 **/*.py 或 src/**/*.cpp。默认为 **/*，表示匹配搜索目录下的所有文件。",
                 "default": "**/*",
             },
         },

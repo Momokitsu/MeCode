@@ -157,16 +157,26 @@ def _terminate_process_tree(
 # 名称、描述、参数和执行入口在工具模块内一起维护。
 TOOL = {
     "name": "bash",
-    "description": "使用 Git Bash 在 MeCode 项目根目录执行 Bash 命令。返回合并的标准输出、错误输出和退出码。timeout 默认 30 秒，最多 600 秒，超时会结束进程树。长输出保留前 2000 和后 8000 字符。",
+    "description": (
+        "使用 Git Bash 执行命令，每次调用的初始工作目录为项目根目录。"
+        "适用于运行测试、构建及其他专用工具不适合完成的命令。"
+        "读取、搜索和编辑文件优先使用相应专用工具。"
+        "command 使用 Bash 语法，而不是 PowerShell 语法。"
+        "timeout 默认 30 秒，允许 1～600 秒；超时会尝试清理进程树，清理失败会报告错误。"
+        "返回合并的标准输出、错误输出和退出码，非零退出码需要结合输出判断。"
+        "输出超过 10000 字符时保留前 2000 和后 8000 字符。"
+    ),
     "input_schema": {
         "type": "object",
         "properties": {
             "command": {
                 "type": "string",
+                "description": "需要执行的非空 Bash 命令。支持 Bash 语法、管道和重定向。包含空格或特殊字符的路径必须正确引用或转义。",
                 "minLength": 1,
             },
             "timeout": {
                 "type": "integer",
+                "description": "命令执行的超时时间，单位为秒。默认为 30 秒，允许范围为 1 至 600 秒。",
                 "minimum": 1,
                 "maximum": 600,
                 "default": 30,

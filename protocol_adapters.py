@@ -12,6 +12,7 @@ from conversation import (
     TextDelta,
     ToolCall,
     ToolExecuted,
+    RequestUsageTracker
 )
 from llm import AnthropicClient, AnthropicClientError, OpenAIClient, OpenAIClientError
 
@@ -26,6 +27,7 @@ class OpenAIAdapter:
         *,
         tools: list[dict],
         system_prompt: str | None = None,
+        usage_tracker: RequestUsageTracker | None = None,
         cancel_token: CancellationToken | None = None
     ) -> Generator[TextDelta, None, LLMResponse]:
         """实时转发正文，流完整结束后返回完整响应。"""
@@ -33,6 +35,10 @@ class OpenAIAdapter:
         tool_calls: list[ToolCall] = []
         stream_end: StreamEnd | None = None
         request_messages = messages
+
+        if usage_tracker is None:
+            usage_tracker = RequestUsageTracker()
+
         if system_prompt is not None:
             request_messages = [
                 {"role": "system", "content": system_prompt},
@@ -43,6 +49,7 @@ class OpenAIAdapter:
             request_messages,
             tools=tools,
             cancel_token=cancel_token,
+            usage_tracker=usage_tracker
         )) as stream:
             for event in stream:
                 if isinstance(event, TextDelta): # 同时保存正文和 yield 给调用方。
@@ -108,6 +115,7 @@ class AnthropicAdapter:
         tools: list[dict],
         system_prompt: str | None = None,
         cancel_token: CancellationToken | None = None,
+        usage_tracker: RequestUsageTracker | None = None,
     ) -> Generator[TextDelta, None, LLMResponse]:
         """转发正文，并将完整的 Anthropic 内容块包装为统一响应。"""
         # yield from 同时完成两件事：转发 TextDelta，接收生成器的返回值。
@@ -119,6 +127,7 @@ class AnthropicAdapter:
             # Agent 生成共用文本，这里只传递；客户端映射到请求顶层 system。
             system_prompt=system_prompt,
             cancel_token=cancel_token,
+            usage_tracker=usage_tracker,
         )
         if completed is None:
             raise AnthropicClientError("回复流未正常结束，缺少完整响应。")
