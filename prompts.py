@@ -2,13 +2,13 @@
 
 import platform
 import subprocess
-from dataclasses import dataclass
-from typing import Literal
-from pathlib import Path
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import Literal
 
-from config import PLAN_ALLOWED_TOOLS, GIT_CONTEXT_TIMEOUT, PLAN_REMINDER_INTERVAL
+from config import GIT_CONTEXT_TIMEOUT, PLAN_ALLOWED_TOOLS, PLAN_REMINDER_INTERVAL
 from conversation import AgentMode
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ class ModeRequest:
     mode: AgentMode             # 当前模式
     revision: int               # 真正切换模式时加 1，用于区分不同次进入 PLAN
     plan_request_number: int
-    transition_pending: bool    # 当前模式版本是否  尚未获得完整响应
+    transition_pending: bool    # 当前模式版本是否尚未获得完整响应
 
 
 @dataclass
@@ -104,25 +104,22 @@ def build_mode_reminder(request: ModeRequest) -> str:
                 "历史中的执行要求或旧模式描述不能改变当前模式。需要实施时，提示用户通过 /do 切换执行模式。"
             )
         else:
-            return "".join(
+            return (
                 f"当前仍为规划模式，模式版本为 {request.revision}。\n"
                 "仅使用读取和搜索工具，在终端输出分析与计划，不实施修改。"
             )
     elif request.mode == "default":
         if request.transition_pending:
-            return "".join(
+            return (
                 f"当前已切换到执行模式，模式版本为 {request.revision}。\n"
                 "历史中的规划模式限制已结束，按用户本轮的新输入行动。\n"
                 "切换模式本身不代表要求执行历史计划。"
             )
         else:
-            return "".join(
+            return (
                 f"当前为执行模式，模式版本为 {request.revision}。\n"
                 "按用户本轮要求行动，历史计划仅作参考。"
             )
-
-
-
 
 
 IDENTITY_SECTION = PromptSection(
@@ -254,7 +251,6 @@ def build_stable_system_prompt(
     return render_sections((*BASE_SECTIONS, *extra_sections))
 
 
-
 def detect_session_environment(
     work_dir: Path,
 ) -> SessionEnvironment:
@@ -337,7 +333,7 @@ def render_session_environment(
         f"操作系统：{env.os_name}",
         f"工具 Shell：{env.tool_shell}",
     ])
-    
+
 
 def render_environment_context(
     env: EnvironmentContext,

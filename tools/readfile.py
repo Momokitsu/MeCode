@@ -4,7 +4,7 @@
 用二进制方式读取前 512 字节。如果含 b"\x00"，抛出 ValueError("不支持读取二进制文件")。这是教材采用的简单检测方法。
 用 UTF-8 打开文件，跳过前 offset 行，最多读取 limit 行。可以用 itertools.islice(file, offset, offset + limit)。
 用 enumerate(..., start=offset + 1) 添加行号，再用换行符拼接。去掉每行末尾的换行时，用 rstrip("\r\n")，保留代码的缩进。
-文件不存在、权限不足和解码失败，让文件操作原本的异常抛出。下一步的工具执行入口会把它们转换成 ToolResult。
+文件不存在、权限不足和解码失败时抛出异常，工具执行入口将其转换成 ToolResult。
 
 执行：
 检查必填参数 path, 缺少时返回错误结果。

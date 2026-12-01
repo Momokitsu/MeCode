@@ -63,7 +63,7 @@ class OpenAIAdapter:
         if stream_end is None:
             raise OpenAIClientError("回复流未正常结束")
 
-        
+
         assistant_message: dict = {
             "role": "assistant",
             "content": "".join(text_parts),
@@ -82,16 +82,17 @@ class OpenAIAdapter:
                 for call in tool_calls
             ]
 
-        return LLMResponse(assistant_message=assistant_message,
-                           tool_calls=tool_calls,
-                           stream_end=stream_end)
-        
+        return LLMResponse(
+            assistant_message=assistant_message,
+            tool_calls=tool_calls,
+        )
+
     def build_result_messages(
         self,
         executions: list[ToolExecuted],
     ) -> list[dict]:
         """按执行结果的顺序，组装全部 tool 消息。"""
-        
+
         tool_results = [
             {
             "role": "tool",
@@ -156,7 +157,6 @@ class AnthropicAdapter:
         return LLMResponse(
             assistant_message={"role": "assistant", "content": content},
             tool_calls=tool_calls,
-            stream_end=stream_end,
         )
 
     def build_result_messages(

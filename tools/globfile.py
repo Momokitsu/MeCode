@@ -4,7 +4,9 @@ from pathlib import Path
 
 from conversation import ToolResult
 from cancellation import CancellationToken
-from config import PROJECT_ROOT, SKIP_DIRS
+from config import PROJECT_ROOT, PERMISSION_ROOT
+from permissions import check_path_permission, PermissionPathError
+from .file_search import checked_glob_files
 
 
 def glob_files(pattern: str, path: str | None = None) -> str:
@@ -18,18 +20,13 @@ def glob_files(pattern: str, path: str | None = None) -> str:
     base = PROJECT_ROOT if path is None else Path(path)
     if not base.is_absolute():
         raise ValueError("搜索路径必须为绝对路径")
-    if not base.exists():
-        raise FileNotFoundError(f"搜索目录不存在：{base}")
-    if not base.is_dir():
-        raise NotADirectoryError(f"搜索路径不是目录：{base}")
+    candidates, skipped = checked_glob_files(base, pattern, root=PERMISSION_ROOT)
 
     matches = []
-    for candidate in base.glob(pattern):
+    for candidate in candidates:
         relative = candidate.relative_to(base)
-        # 按相对于根目录的部分判断，根目录自身的父目录名不影响搜索。
-        if any(part in SKIP_DIRS for part in relative.parts[:-1]):
-            continue
-        if not candidate.is_file():
+        if check_path_permission(str(candidate), root=PERMISSION_ROOT).effect != "allow":
+            skipped += 1
             continue
         try:
             modified = candidate.stat().st_mtime_ns
@@ -41,12 +38,13 @@ def glob_files(pattern: str, path: str | None = None) -> str:
     # 先按路径打破同一修改时间的平局，使结果顺序稳定，再优先显示最近修改的文件。
     matches.sort(key=lambda item: item[1])
     matches.sort(key=lambda item: item[0], reverse=True)
-    if not matches:
-        return "未找到匹配文件"
-
     paths = [relative for _, relative in matches[:200]]
+    if not paths:
+        paths.append("未找到匹配文件")
     if len(matches) > 200:
         paths.append(f"其余 {len(matches) - 200} 个匹配文件已省略")
+    if skipped:
+        paths.append(f"因路径限制或无法访问跳过 {skipped} 项")
     return "\n".join(paths)
 
 
@@ -61,6 +59,8 @@ def _run_glob(arguments: dict[str, object], cancel_token: CancellationToken | No
 
     try:
         result = glob_files(pattern, arguments.get("path"))
+    except PermissionPathError as exc:
+        return ToolResult(content=str(exc), is_error=True, error_kind="permission_denied")
     except (OSError, ValueError) as exc:
         return ToolResult(content=str(exc), is_error=True)
     return ToolResult(content=result)

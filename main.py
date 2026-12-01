@@ -3,24 +3,27 @@
 import os
 import sys
 
-from conversation import Conversation, AgentMode
-from llm import (
-    LLMError,
-    OpenAIClient,
-    create_client,
-)
-from config import PROJECT_ROOT
-from tools.registry import build_tools
-from terminal_ui import TerminalUI
-from agent import stream_agent_turn, AgentError
-from protocol_adapters import AnthropicAdapter, OpenAIAdapter
+from agent import AgentError, stream_agent_turn
 from cancellation import CancellationToken
-from prompts import render_session_environment, detect_session_environment, ModeState
+from config import BASH_PERMISSION_RULES, PROJECT_ROOT
+from conversation import AgentMode, Conversation
+from llm import LLMError, OpenAIClient, create_client
+from permissions import validate_bash_rules
+from prompts import ModeState, detect_session_environment, render_session_environment
+from protocol_adapters import AnthropicAdapter, OpenAIAdapter
+from terminal_ui import TerminalUI
+from tools.registry import build_tools
 
 EXIT_WORDS = {"/exit", "/quit", "/q"}
 
 
 def main() -> int:
+    try:
+        validate_bash_rules(BASH_PERMISSION_RULES)
+    except (TypeError, ValueError) as exc:
+        print(f"Bash 权限规则配置错误: {exc}", file=sys.stderr)
+        return 1
+
     try:
         protocol = os.environ.get("MECODE_PROTOCOL", "openai")
         client = create_client(os.environ.get("DEEPSEEK_API_KEY"), protocol=protocol)
@@ -30,7 +33,7 @@ def main() -> int:
             if isinstance(client, OpenAIClient)
             else AnthropicAdapter(client)
         )
-        
+
     except LLMError as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -49,7 +52,7 @@ def main() -> int:
         try:
             user_input = ui.read_input().strip()
         except (EOFError, KeyboardInterrupt):
-            break 
+            break
 
         if not user_input:
             continue
@@ -66,10 +69,16 @@ def main() -> int:
             if mode_state.set_mode(AgentMode.DEFAULT):
                 ui.set_mode(mode_state.mode)
             continue
-        
+
         try:
             available_tools = build_tools(protocol, mode=mode_state.mode)
             cancel_token = CancellationToken()
+
+            def request_approval(tool_name: str, arguments: dict[str, object], reason: str) -> bool:
+                return ui.request_tool_approval(
+                    tool_name, arguments, reason, cancel_token=cancel_token,
+                )
+
             events = stream_agent_turn(
                 adapter,
                 conversation,
@@ -77,9 +86,10 @@ def main() -> int:
                 tools=available_tools,
                 session_context=session_context,
                 cancel_token=cancel_token,
-                mode_state=mode_state
+                mode_state=mode_state,
+                request_approval=request_approval,
             )
-            answer, usage = ui.show_reply(user_input, events, cancel_token=cancel_token)
+            usage = ui.show_reply(user_input, events, cancel_token=cancel_token)
         except (LLMError, AgentError) as exc:
             print(flush=True)
             print(exc, file=sys.stderr)

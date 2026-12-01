@@ -7,6 +7,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
+# 两种协议使用相同的模型和服务地址。
+MODEL_NAME = "deepseek-flash"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+
+
 # 文件名搜索和内容搜索使用同一份目录排除设置。
 SKIP_DIRS = {".git", "node_modules", ".idea", "vendor", "__pycache__", ".venv", "venv"}
 
@@ -23,15 +28,15 @@ MAX_CONSECUTIVE_UNKNOWN = 3
 ESC_POLL_INTERVAL = 0.05
 
 
-# Bash 工具的子进程生命周期管理
-BASH_POLL_INTERVAL = 0.1 # 子进程轮询间隔即每隔 0.1 秒检查一次子进程的运行状态和取消信号。
-BASH_CLEANUP_TIMEOUT = 2.0 # 子进程清理超时时间, 给予进程一定的时间进行资源清理
-BASH_REAP_TIMEOUT = 1.0 # 子进程回收超时时间
+# Bash 进程的检查间隔和清理超时，单位为秒。
+BASH_POLL_INTERVAL = 0.1  # 检查进程状态和取消信号的间隔
+BASH_CLEANUP_TIMEOUT = 2.0  # 等待结束进程树的最长时间
+BASH_REAP_TIMEOUT = 1.0  # 等待进程退出的最长时间
 
 
-# 多线程
-MAX_TOOL_WORKERS = 4 # 同时执行的工具数
-TOOL_POLL_INTERVAL = 0.05 # 控制主线程检查取消和完成情况的间隔
+# 工具并发执行
+MAX_TOOL_WORKERS = 4  # 同时执行的工具数
+TOOL_POLL_INTERVAL = 0.05  # 主线程检查取消和完成情况的间隔，单位为秒
 
 
 # Plan 模式允许的工具
@@ -48,3 +53,11 @@ GIT_CONTEXT_TIMEOUT = 2.0
 
 # 规划模式首次请求发完整提醒，此后每隔 5 次请求重复。
 PLAN_REMINDER_INTERVAL = 5
+
+
+# 文件工具允许访问的根目录。
+PERMISSION_ROOT = PROJECT_ROOT
+
+
+# Bash 规则按完整命令匹配，例如 ("deny", "git push --force")。
+BASH_PERMISSION_RULES: tuple[tuple[str, str], ...] = ()

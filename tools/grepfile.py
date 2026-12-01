@@ -2,14 +2,14 @@
 搜索文件：
 检查绝对路径，不符合时抛出 ValueError。
 用 re.compile(pattern) 编译正则。表达式不合法时，让 re.error 向外抛。
-读取前 512 字节，含 b"\x00" 就返回空字符串，跳过二进制文件。
+读取前 512 字节，含 b"\x00" 就返回空列表，跳过二进制文件。
 用 UTF-8 打开文件，再用 enumerate(file, start=1) 逐行搜索：
 
 搜索目录：
 先执行 re.compile(pattern)，确保即使目录为空，非法正则也会报错。
 确定搜索路径并检查绝对路径、是否存在。
 路径是文件时，直接调用 grep_file()。
-路径是目录时，用 glob(include) 找候选文件，排除目录和 SKIP_DIRS 中的路径。
+路径是目录时，用 checked_glob_files 查找候选文件，检查路径权限并跳过排除目录。
 逐个调用 grep_file()，把非空结果加入总结果。
 所有文件合计最多 100 条，达到上限就结束。
 拼接结果，没有结果时返回提示。
@@ -20,7 +20,9 @@ from pathlib import Path
 
 from conversation import ToolResult
 from cancellation import CancellationToken
-from config import PROJECT_ROOT, SKIP_DIRS
+from config import PROJECT_ROOT, PERMISSION_ROOT
+from permissions import check_path_permission, PermissionPathError
+from .file_search import checked_glob_files
 
 
 def grep_file(path: str, pattern: str) -> list[str]:
@@ -32,6 +34,10 @@ def grep_file(path: str, pattern: str) -> list[str]:
     target = Path(path)
     if not target.is_absolute():
         raise ValueError("文件路径必须为绝对路径")
+
+    decision = check_path_permission(str(target), root=PERMISSION_ROOT)
+    if decision.effect != "allow":
+        raise PermissionPathError(decision.reason)
 
     pat = re.compile(pattern)
 
@@ -62,7 +68,7 @@ def grep(pattern: str, path: str | None = None, include: str = "**/*") -> str:
     include_path = Path(include)
     if not include or include_path.anchor or ".." in include_path.parts:
         raise ValueError("include 必须是搜索目录下的非空相对模式")
-    
+
     re.compile(pattern)
     if path is None:
         target = PROJECT_ROOT
@@ -71,31 +77,37 @@ def grep(pattern: str, path: str | None = None, include: str = "**/*") -> str:
 
     if not target.is_absolute():
         raise ValueError("文件路径必须为绝对路径")
-    if not target.exists():
-        raise FileNotFoundError(f"路径不存在: {target}")
+    decision = check_path_permission(str(target), root=PERMISSION_ROOT)
+    if decision.effect != "allow":
+        raise PermissionPathError(decision.reason)
 
     results = []
+    skipped = 0
     if target.is_file():
         results = grep_file(str(target), pattern)
     elif target.is_dir():
-        for candidate in target.glob(include):
-            relative = candidate.relative_to(target)
-            if candidate.is_dir() or any(part in SKIP_DIRS for part in relative.parts[:-1]):
-                continue
+        candidates, skipped = checked_glob_files(target, include, root=PERMISSION_ROOT)
+        for candidate in candidates:
             if len(results) >= 100:
                 break
 
-            matches = grep_file(str(candidate), pattern)
+            try:
+                matches = grep_file(str(candidate), pattern)
+            except PermissionPathError:
+                skipped += 1
+                continue
             for line in matches:
                 results.append(line)
                 if len(results) >= 100:
                     break
-                
+
     else:
         raise ValueError(f"不支持的路径类型: {target}")
 
     if not results:
-        return "未找到匹配内容"
+        results.append("未找到匹配内容")
+    if skipped:
+        results.append(f"因路径限制或无法访问跳过 {skipped} 项")
     return "\n".join(results)
 
 
@@ -116,6 +128,8 @@ def _run_grep(arguments: dict[str, object], cancel_token: CancellationToken | No
 
     try:
         content = grep(pattern, path, include)
+    except PermissionPathError as exc:
+        return ToolResult(content=str(exc), is_error=True, error_kind="permission_denied")
     except (OSError, ValueError, re.error) as exc:
         return ToolResult(content=str(exc), is_error=True)
 

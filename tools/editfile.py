@@ -9,8 +9,16 @@ from conversation import ToolResult
 from cancellation import CancellationToken
 
 
-def edit_file(path: str, old_string: str, new_string: str) -> str:
+def edit_file(
+    path: str,
+    old_string: str,
+    new_string: str,
+    *,
+    cancel_token: CancellationToken | None = None,
+) -> str:
     """替换唯一的原文，返回确认文字和修改位置附近的行号。空新文本表示删除。"""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     target = Path(path)
     if not target.is_absolute():
         raise ValueError("文件路径必须为绝对路径")
@@ -42,12 +50,24 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
     mode = S_IMODE(target.stat().st_mode)
     temporary_path = None
     try:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
         # 临时文件与目标放在同一个目录，写完并关闭后再原子替换目标。
         # 即使临时写入失败，原文件也不会被截断为半份内容。
-        with NamedTemporaryFile(dir=target.parent, prefix=".mecode-edit-", delete=False) as temporary:
+        with NamedTemporaryFile(
+            dir=target.parent,
+            prefix=".mecode-edit-",
+            delete=False,
+        ) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(data)
+
         temporary_path.chmod(mode)
+
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
         os.replace(temporary_path, target)
     finally:
         if temporary_path is not None:
@@ -62,16 +82,31 @@ def edit_file(path: str, old_string: str, new_string: str) -> str:
     return f"成功替换 1 处内容到 {target}\n{preview}".rstrip("\n")
 
 
-def _run_edit_file(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
+def validate_arguments(arguments: dict[str, object]) -> ToolResult | None:
+    """检查参数。合法时返回 None，否则返回错误结果。"""
     # 三个字段都是必填字符串，只有 new_string 允许为空。
     for name in ("path", "old_string", "new_string"):
         if name not in arguments:
             return ToolResult(content=f"缺少参数 {name}", is_error=True)
         if type(arguments[name]) is not str:
             return ToolResult(content=f"参数 {name} 需为字符串", is_error=True)
+    if not arguments["old_string"]:
+        return ToolResult(content="old_string 不能为空", is_error=True)
+    return None
+
+
+def _run_edit_file(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
+    error = validate_arguments(arguments)
+    if error is not None:
+        return error
 
     try:
-        result = edit_file(arguments["path"], arguments["old_string"], arguments["new_string"])
+        result = edit_file(
+            arguments["path"],
+            arguments["old_string"],
+            arguments["new_string"],
+            cancel_token=cancel_token
+        )
     except (OSError, ValueError) as exc:
         return ToolResult(content=str(exc), is_error=True)
     return ToolResult(content=result)
@@ -107,5 +142,6 @@ TOOL = {
         "required": ['path', 'old_string', 'new_string'],
     },
     "execute": _run_edit_file,
+    "validate": validate_arguments,
     "is_concurrency_safe": False,
 }

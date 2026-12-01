@@ -75,7 +75,7 @@ def execute_concurrent_batch(
     interrupted = False
     error: Exception | None = None
     executor: ThreadPoolExecutor | None = None
-    
+
     try:
         cancel_token.raise_if_cancelled()
         # 创建失败也进入统一异常处理；提前取消时不创建线程池。

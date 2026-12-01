@@ -2,14 +2,28 @@
 
 import json
 from collections.abc import Generator, Iterator
-from typing import Literal
-from httpx2 import ReadTimeout, TransportError
-from conversation import TextDelta, StreamEnd, ToolCall, RequestUsageTracker, TokenUsage
-from cancellation import CancellationToken
 
-from openai import APIConnectionError as OpenAIAPIConnectionError, APIError as OpenAIAPIError, APITimeoutError as OpenAIAPITimeoutError, AuthenticationError as OpenAIAuthenticationError, OpenAI, omit
-from anthropic import APIConnectionError as AnthropicAPIConnectionError, APIError as AnthropicAPIError, APITimeoutError as AnthropicAPITimeoutError, AuthenticationError as AnthropicAuthenticationError, Anthropic
-from anthropic import omit as anthropic_omit
+from anthropic import (
+    APIConnectionError as AnthropicAPIConnectionError,
+    APIError as AnthropicAPIError,
+    APITimeoutError as AnthropicAPITimeoutError,
+    AuthenticationError as AnthropicAuthenticationError,
+    Anthropic,
+    omit as anthropic_omit,
+)
+from httpx2 import ReadTimeout, TransportError
+from openai import (
+    APIConnectionError as OpenAIAPIConnectionError,
+    APIError as OpenAIAPIError,
+    APITimeoutError as OpenAIAPITimeoutError,
+    AuthenticationError as OpenAIAuthenticationError,
+    OpenAI,
+    omit,
+)
+
+from cancellation import CancellationToken
+from config import DEEPSEEK_BASE_URL, MODEL_NAME
+from conversation import RequestUsageTracker, StreamEnd, TextDelta, TokenUsage, ToolCall
 
 
 class LLMError(Exception):
@@ -26,15 +40,14 @@ class AnthropicClientError(LLMError):
 
 class OpenAIClient:
     def __init__(self, api_key: str | None) -> None:
-        self.model = "deepseek-flash"
+        self.model = MODEL_NAME
         api_key = (api_key or "").strip()
         if not api_key:
             raise OpenAIClientError("请先设置环境变量 DEEPSEEK_API_KEY。")
         self.client = OpenAI(
             api_key=api_key,
-            base_url="https://api.deepseek.com",
+            base_url=DEEPSEEK_BASE_URL,
         )
-
 
 
     def stream_answer(
@@ -42,7 +55,6 @@ class OpenAIClient:
         messages: list[dict],
         tools: list[dict] | None = None,
         *,
-        tool_choice: Literal["none"] | None = None,
         cancel_token: CancellationToken | None = None,
         usage_tracker: RequestUsageTracker | None = None,
     ) -> Iterator[TextDelta | StreamEnd | ToolCall]:
@@ -50,19 +62,18 @@ class OpenAIClient:
             cancel_token = CancellationToken()
         if usage_tracker is None:
             usage_tracker = RequestUsageTracker()
-        
+
         finish_reason = None
         has_text = False
         pending_calls: dict[int, dict[str, str]] = {}
         thinking_content = []
-        
+
         try:
             cancel_token.raise_if_cancelled()
             with self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 tools=tools if tools is not None else omit,
-                tool_choice=tool_choice if tool_choice is not None else omit,
                 stream=True,
                 reasoning_effort="medium",
                 extra_body={"thinking": {"type": "enabled"}}
@@ -158,7 +169,7 @@ class OpenAIClient:
             raise OpenAIClientError("DeepSeek 未返回文本回复，可以重试本轮问题。")
 
         reasoning_content = "".join(thinking_content)
-        
+
         cancel_token.raise_if_cancelled()
         snapshot = usage_tracker.snapshot()
         yield StreamEnd(
@@ -173,21 +184,20 @@ class OpenAIClient:
 
 class AnthropicClient:
     def __init__(self, api_key: str | None) -> None:
-            self.model = "deepseek-flash"
-            api_key = (api_key or "").strip()
-            if not api_key:
-                raise AnthropicClientError("请先设置环境变量 DEEPSEEK_API_KEY。")
-            self.client = Anthropic(
-                api_key=api_key,
-                base_url="https://api.deepseek.com/anthropic",
-            )
+        self.model = MODEL_NAME
+        api_key = (api_key or "").strip()
+        if not api_key:
+            raise AnthropicClientError("请先设置环境变量 DEEPSEEK_API_KEY。")
+        self.client = Anthropic(
+            api_key=api_key,
+            base_url=f"{DEEPSEEK_BASE_URL.rstrip('/')}/anthropic",
+        )
 
     def stream_message(
         self,
         messages: list[dict],
         *,
         tools: list[dict] | None = None,
-        allow_tool_call: bool = True,
         system_prompt: str | None = None,
         cancel_token: CancellationToken | None = None,
         usage_tracker: RequestUsageTracker | None = None,
@@ -197,8 +207,8 @@ class AnthropicClient:
             cancel_token = CancellationToken()
         if usage_tracker is None:
             usage_tracker = RequestUsageTracker()
-        finish_reason = None    
-        has_text = False        
+        finish_reason = None
+        has_text = False
         # 保存协议原始字段，结束事件只覆盖非空值，不与开始事件相加。
         raw_usage: dict[str, int | None] = {
             "input_tokens": None,
@@ -239,12 +249,11 @@ class AnthropicClient:
                 model=self.model,
                 messages=messages,
                 # 系统提示词作为请求参数发送，不插入或修改对话历史。
-                # None 表示省略该字段，保留尚未传入提示词的旧调用方式。
+                # 未提供系统提示词时，省略该请求字段。
                 system=system_prompt if system_prompt is not None else anthropic_omit,
                 stream=True,
                 max_tokens=2048,
                 tools=tools if tools is not None else anthropic_omit,
-                tool_choice=anthropic_omit if allow_tool_call else {"type": "none"},
                 # Anthropic SDK 需要 budget_tokens，DeepSeek 只读取思考模式的开关。
                 thinking={"type": "enabled", "budget_tokens": 1024} if tools is not None else anthropic_omit,
             ) as stream:
@@ -298,7 +307,7 @@ class AnthropicClient:
                     elif event.type == "message_delta":
                         if event.delta.stop_reason is not None:
                             finish_reason = event.delta.stop_reason
-                        # 兼容结束事件补充输入用量；缺失的字段不覆盖已取得的值。
+                        # 结束事件可能补充输入用量；缺失字段不覆盖已有统计。
                         observe_usage(event.usage, final=event.delta.stop_reason is not None)
 
                     elif event.type == "message_stop": #	标记服务端已发送结束事件。
@@ -338,8 +347,6 @@ class AnthropicClient:
         content = [block for _, block in sorted(content_blocks.items())]
         tool_blocks = [block for block in content if block["type"] == "tool_use"]
         if finish_reason == "tool_use":
-            if not allow_tool_call:
-                raise AnthropicClientError("回传结果后模型又请求调用工具，本轮已结束。")
             if tools is None or not tool_blocks or any(
                 not block.get("id") or not block.get("name") or not isinstance(block.get("input"), dict)
                 for block in tool_blocks
@@ -364,5 +371,5 @@ def create_client(api_key: str | None, protocol="openai") -> OpenAIClient | Anth
         return OpenAIClient(api_key)
     if protocol == "anthropic":
         return AnthropicClient(api_key)
-    
+
     raise LLMError(f"不支持的协议: {protocol}")

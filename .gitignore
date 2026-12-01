@@ -5,9 +5,6 @@ __pycache__/
 venv/
 env/
 
-# 本地依赖清单
-/requirements.txt
-
 # 测试、类型检查与覆盖率缓存
 .pytest_cache/
 .mypy_cache/
@@ -29,6 +26,6 @@ Thumbs.db
 
 test.md
 
-# 本地章节学习文档
+# 本地章节文档和练习文件；正式回归测试放在 tests/。
 /docx/
 /test/

@@ -28,7 +28,7 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
         raise ValueError("command 不能为空")
     if not 1 <= timeout <= 600:
         raise ValueError("timeout 必须在 1～600 秒之间")
-    
+
     if cancel_token is None:
         cancel_token = CancellationToken()
 
@@ -67,7 +67,7 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
                 except subprocess.TimeoutExpired:
                     # 只是本次短等待结束，继续检查取消和总超时。
                     continue
-                
+
         except KeyboardInterrupt:
             try:
                 _terminate_process_tree(process)
@@ -76,7 +76,7 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
                     f"Bash 进程树清理失败：{cleanup_error}"
                 ) from cleanup_error
             raise
-        
+
         except AgentCancelled as exc:
             _terminate_process_tree(process)
             raise BashCancelled() from exc
@@ -151,7 +151,6 @@ def _terminate_process_tree(
         process.wait(timeout=BASH_REAP_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
         raise OSError("进程树清理超时，进程状态未知") from exc
-
 
 
 # 名称、描述、参数和执行入口在工具模块内一起维护。

@@ -5,7 +5,7 @@ import signal
 import sys
 from _thread import interrupt_main
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from threading import Event, Thread
 from time import monotonic
 
@@ -29,7 +29,7 @@ from rich.segment import Segment, Segments
 from rich.text import Text
 
 from cancellation import CancellationToken
-from config import ESC_POLL_INTERVAL
+from config import ESC_POLL_INTERVAL, PROJECT_ROOT
 from conversation import (
     AgentEvent,
     AgentMode,
@@ -70,6 +70,8 @@ class TerminalUI:
         self._console = Console() if self._output is not None else None
         # 请求失败时 show_reply 不会返回，入口仍可读取最近一次完整请求的累计用量。
         self.last_usage = UsageAccumulator().snapshot()
+        self._cancel_watch_stack: ExitStack | None = None
+        self._cancel_watch_token: CancellationToken | None = None
 
     def show_banner(self) -> None:
         if self._output is None:
@@ -154,13 +156,11 @@ class TerminalUI:
         events: Iterator[AgentEvent],
         *,
         cancel_token: CancellationToken | None = None,
-    ) -> tuple[str, UsageReport]:
-        """显示循环事件，返回最终答复和累计用量；异常继续向调用方传播。"""
+    ) -> UsageReport:
+        """显示循环事件，返回累计用量；异常继续向调用方传播。"""
         self.begin_reply(user_text)
-        # 每次请求重新收集正文，避免把中间操作说明拼进最终答复。
-        parts: list[str] = []
+        # 只缓存当前尚未固定到终端的正文，完整回复由 Agent 保存。
         display_parts: list[str] = []
-        answer = ""
         self.last_usage = UsageAccumulator().snapshot()
         live = None
         if self._console is not None:
@@ -197,7 +197,6 @@ class TerminalUI:
                 for event in events:
                     if isinstance(event, IterationStarted):
                         flush_display()
-                        parts.clear()
                         self._show_status(f"第 {event.iteration}/{event.max_iterations} 次请求")
                         continue
                     if isinstance(event, UsageUpdated):
@@ -206,7 +205,7 @@ class TerminalUI:
                         continue
                     if isinstance(event, ToolStarted):
                         flush_display()
-                        self._show_status(f"正在执行工具 {event.call.name}")
+                        self._show_status(f"正在处理工具 {event.call.name}")
                         continue
                     if isinstance(event, ToolExecuted):
                         # 工具提示单独显示，正文只收集模型发来的文本片段。
@@ -217,7 +216,6 @@ class TerminalUI:
                         self.last_usage = event.usage
                         flush_display()
                         if event.reason == "completed":
-                            answer = "".join(parts)
                             self._show_status(f"本轮完成，共 {event.iterations} 次请求")
                         elif event.reason == "max_iterations":
                             self._show_status(f"已达到 {event.iterations} 次请求上限，本轮停止，任务可能尚未完成")
@@ -231,7 +229,6 @@ class TerminalUI:
                         # 继续消费到生成器结束，确保 Agent 的 finally 保存历史。
                         continue
                     if isinstance(event, TextDelta):
-                        parts.append(event.text)
                         display_parts.append(event.text)
                         if live is None:
                             print(event.text, end="", flush=True)
@@ -252,10 +249,109 @@ class TerminalUI:
                     # 出错时也保留已收到的正文，便于用户查看中断位置。
                     flush_display()
 
-        return answer, self.last_usage
+        return self.last_usage
 
     @contextmanager
     def _watch_cancel(self, cancel_token: CancellationToken | None) -> Iterator[bool]:
+        """持有运行阶段监听器，审批时可以完整释放并重新建立。"""
+        with ExitStack() as stack:
+            self._cancel_watch_stack = stack
+            self._cancel_watch_token = cancel_token
+            try:
+                yield stack.enter_context(self._listen_cancel(cancel_token))
+            finally:
+                self._cancel_watch_stack = None
+                self._cancel_watch_token = None
+
+    def request_tool_approval(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+        reason: str,
+        *,
+        cancel_token: CancellationToken,
+    ) -> bool:
+        """主线程审批一次工具操作；取消和中断向上传播。"""
+        cancel_token.raise_if_cancelled()
+        if self._output is None:
+            self._show_status("非交互终端无法确认工具操作，本次拒绝执行")
+            return False
+
+        # 完整展示申请内容，不截断；repr 转义终端控制字符。
+        if tool_name == "bash":
+            details = (
+                f"初始工作目录：{PROJECT_ROOT}\n"
+                f"命令（转义显示）：{arguments.get('command')!r}"
+            )
+        elif tool_name == "write_file":
+            details = (
+                f"目标路径：{arguments.get('path')!r}\n"
+                "操作：写入完整内容；已有文件会被覆盖\n"
+                f"完整内容（转义显示）：{arguments.get('content')!r}"
+            )
+            if arguments.get("content") == "":
+                details += "\n注意：写入空内容，已有文件将被清空。"
+        elif tool_name == "edit_file":
+            details = (
+                f"目标路径：{arguments.get('path')!r}\n"
+                f"待替换原文（转义显示）：{arguments.get('old_string')!r}\n"
+                f"替换后文本（转义显示）：{arguments.get('new_string')!r}"
+            )
+            if arguments.get("new_string") == "":
+                details += "\n注意：将删除匹配的原文。"
+        else:
+            self._show_status("此工具没有审批展示方式，本次拒绝执行")
+            return False
+
+        stack = self._cancel_watch_stack
+        watch_token = self._cancel_watch_token
+        if stack is not None:
+            # close 会先 join 监听线程，再退出 raw mode 并关闭输入对象。
+            stack.close()
+        completed = False
+        try:
+            cancel_token.raise_if_cancelled()
+            # 完整内容留在终端滚动区，长内容可向上查看。
+            self._show_status(
+                f"工具 {tool_name} 需要审批\n{details}\n原因：{reason!r}\n"
+                "[Y] 允许一次  [N / Enter] 拒绝  [Esc] 取消本轮  [Ctrl+C] 退出"
+            )
+            approved = self._read_approval(cancel_token)
+            cancel_token.raise_if_cancelled()
+            completed = True
+            self._show_status("已允许本次操作" if approved else "已拒绝本次操作")
+            return approved
+        finally:
+            # 中断或取消时交给外层收尾；正常选择后才恢复运行监听。
+            if stack is not None and completed and not cancel_token.is_cancelled:
+                stack.enter_context(self._listen_cancel(watch_token))
+
+    def _read_approval(self, cancel_token: CancellationToken) -> bool:
+        """审批期间唯一的键盘读取者；定期检查外部取消，不消费管道输入。"""
+        idle = Event()
+        with closing(create_input()) as keyboard, keyboard.raw_mode():
+            while True:
+                cancel_token.raise_if_cancelled()
+                if keyboard.closed:
+                    return False
+                keys = keyboard.read_keys()
+                if not keys:
+                    idle.wait(ESC_POLL_INTERVAL)
+                    keys = keyboard.read_keys() or keyboard.flush_keys()
+                # 同批按键中，取消和中断优先于允许。
+                if any(key.key == Keys.ControlC for key in keys):
+                    raise KeyboardInterrupt()
+                if any(key.key == Keys.Escape for key in keys):
+                    cancel_token.cancel()
+                    cancel_token.raise_if_cancelled()
+                for key in keys:
+                    if key.key in ("n", "N", Keys.ControlM, Keys.ControlJ, Keys.ControlD):
+                        return False
+                    if key.key in ("y", "Y"):
+                        return True
+
+    @contextmanager
+    def _listen_cancel(self, cancel_token: CancellationToken | None) -> Iterator[bool]:
         """只在 Windows 交互终端的回复阶段监听键盘，离开后回收监听线程。"""
         if cancel_token is None or self._output is None or os.name != "nt":
             # 管道输入由 read_input 消费，不能让监听线程抢读。

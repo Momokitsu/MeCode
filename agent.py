@@ -3,7 +3,13 @@
 
 from collections.abc import Iterator
 
-from config import MAX_ITERATIONS, MAX_CONSECUTIVE_UNKNOWN, MAX_TOOL_WORKERS, PROJECT_ROOT
+from cancellation import AgentCancelled, CancellationToken
+from config import (
+    MAX_CONSECUTIVE_UNKNOWN,
+    MAX_ITERATIONS,
+    MAX_TOOL_WORKERS,
+    PROJECT_ROOT,
+)
 from conversation import (
     AgentEvent,
     Conversation,
@@ -20,11 +26,18 @@ from conversation import (
     RequestUsageTracker
 )
 from llm import LLMError
+from permissions import ApprovalCallback
+from prompts import (
+    ModeState,
+    assemble_prompt_payload,
+    build_mode_reminder,
+    build_stable_system_prompt,
+    detect_environment,
+    render_environment_context,
+)
 from protocol_adapters import AnthropicAdapter, OpenAIAdapter
-from tools.registry import execute_tool_call, is_tool_concurrency_safe
-from cancellation import AgentCancelled, CancellationToken
 from tool_executor import execute_concurrent_batch
-from prompts import build_stable_system_prompt, build_mode_reminder, render_environment_context, detect_environment, assemble_prompt_payload, ModeState
+from tools.registry import execute_tool_call, is_tool_concurrency_safe
 
 
 class AgentError(Exception):
@@ -43,6 +56,7 @@ def stream_agent_turn(
     cancel_token: CancellationToken | None = None,
     max_tool_workers: int = MAX_TOOL_WORKERS,
     mode_state: ModeState,
+    request_approval: ApprovalCallback | None = None
 ) -> Iterator[AgentEvent]:
     """处理一轮用户输入，持续产生过程事件。"""
     if type(max_iterations) is not int or max_iterations < 1:
@@ -57,7 +71,7 @@ def stream_agent_turn(
         or max_tool_workers < 1
     ):
         raise ValueError("max_tool_workers 必须为正整数")
-    
+
     mode = mode_state.mode
     system_prompt = build_stable_system_prompt()
 
@@ -70,7 +84,7 @@ def stream_agent_turn(
     reply_messages: list[dict] = []
     usage = UsageAccumulator()
 
-    # 区分已完成、执行中断和尚未执行的工具调用，并在异常退出时维护消息历史的完整性。。
+    # 区分已完成、执行中断和尚未执行的工具调用，并在异常退出时维护消息历史的完整性。
     pending_response: LLMResponse | None = None # 原始工具调用计划
     executions: list[ToolExecuted] = [] # 已收集的执行结果
     active_call_id: str | None = None # 当前执行位置
@@ -111,18 +125,18 @@ def stream_agent_turn(
             )
             request_in_progress = False
             mode_state.confirm_response(mode_request)
-            
+
             report = usage.add(usage_tracker.snapshot(), final=usage_tracker.final_received)
 
             if response.tool_calls: # 登记 pending_response，并清空 executions
                 pending_response = response
-                executions = []            
+                executions = []
             else: # 将完整助手消息加入 reply_messages。
-                reply_messages.append(response.assistant_message)  
+                reply_messages.append(response.assistant_message)
 
             yield UsageUpdated(report)
             cancel_token.raise_if_cancelled() # 完整响应已登记，工具尚未执行
-                
+
             if not response.tool_calls:
                 yield LoopComplete(
                     iterations=iteration,
@@ -149,8 +163,8 @@ def stream_agent_turn(
 
                 if batch.concurrent and len(batch.calls) > 1:
                     for call in batch.calls:
-                        yield ToolStarted(call=call) 
-                        cancel_token.raise_if_cancelled()# 收到开始事件后取消，工具仍视为未执行   
+                        yield ToolStarted(call=call)
+                        cancel_token.raise_if_cancelled()# 收到开始事件后取消，工具仍视为未执行
                     outcome = execute_concurrent_batch(batch, cancel_token=cancel_token, max_workers=max_tool_workers, mode=mode)
                     executions.extend(outcome.executions)
                     active_call_id = None
@@ -166,13 +180,23 @@ def stream_agent_turn(
                     cancel_token.raise_if_cancelled()
 
                     # 正常完成的并发批次只包含已注册的读工具。
-                    consecutive_unknown = 0    
+                    consecutive_unknown = 0
                 else:
                     call = batch.calls[0]
                     yield ToolStarted(call=call)
-                    cancel_token.raise_if_cancelled()# 收到开始事件后取消，工具仍视为未执行                      
-                    active_call_id = call.call_id                     
-                    result = execute_tool_call(call, cancel_token=cancel_token, mode=mode)  
+                    cancel_token.raise_if_cancelled()# 收到开始事件后取消，工具仍视为未执行
+                    def mark_execution_started() -> None:
+                        nonlocal active_call_id
+                        # 审批阶段还未执行，只有进入工具函数前才登记。
+                        active_call_id = call.call_id
+
+                    result = execute_tool_call(
+                        call,
+                        cancel_token=cancel_token,
+                        mode=mode,
+                        request_approval=request_approval,
+                        on_execute=mark_execution_started,
+                    )
                     # 根据 error_kind 更新 consecutive_unknown
                     if result.error_kind=="unknown_tool":
                         consecutive_unknown += 1
@@ -182,10 +206,10 @@ def stream_agent_turn(
                         stop_for_unknown=True
 
                     execution = ToolExecuted(call=call, result=result)
-                    executions.append(execution)                      
-                    active_call_id = None                             
-                    yield execution 
-                    cancel_token.raise_if_cancelled() # 保留真实结果，阻止后续操作                                  
+                    executions.append(execution)
+                    active_call_id = None
+                    yield execution
+                    cancel_token.raise_if_cancelled() # 保留真实结果，阻止后续操作
 
             # 将这一批完整消息同时加入 messages 和 reply_messages 并清除 pending_response。
             batch_messages = [
@@ -203,7 +227,7 @@ def stream_agent_turn(
                     usage=usage.snapshot(),
                 )
                 return
-            
+
         yield LoopComplete(
             iterations=max_iterations,
             reason="max_iterations",

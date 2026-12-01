@@ -43,9 +43,8 @@ class StreamEnd:
 class ToolResult:
     content: str       # 返回给模型的文本内容
     is_error: bool = False # 标记为错误结果
-    
-    error_kind: Literal["unknown_tool",  "mode_denied"] | None = None # 供循环判断错误类别，不依赖错误文本。
 
+    error_kind: Literal["unknown_tool", "mode_denied", "permission_denied"] | None = None
 
 @dataclass
 class ToolCall:
@@ -65,7 +64,6 @@ class LLMResponse:
     # 可直接放入下一次请求的助手消息，包含协议要求的思考内容。
     assistant_message: dict
     tool_calls: list[ToolCall] # 来自完整回复的工具调用
-    stream_end: StreamEnd
 
 
 @dataclass(frozen=True)
@@ -102,7 +100,7 @@ class UsageAccumulator:
             if old is None:
                 return current
             return old + current
-        
+
         # 分别累计输入、输出。
         self._total = TokenUsage(
             prompt_tokens=add_total(self._total.prompt_tokens, usage.prompt_tokens),
@@ -181,12 +179,11 @@ class RequestUsageTracker:
         )
 
         self.final_received = self.final_received or final
-            
-    
+
+
     def snapshot(self) -> TokenUsage:
         """取得当前不可变统计快照。"""
         return self.usage
-        
 
 
 @dataclass
