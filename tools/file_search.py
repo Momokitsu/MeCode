@@ -13,10 +13,13 @@ def checked_glob_files(
     pattern: str,
     *,
     root: Path,
+    token=None,
 ) -> tuple[list[Path], int]:
     if not pattern:
         raise ValueError("pattern 不能为空")
     pattern_path = Path(pattern)
+    if len(pattern_path.parts) > 128:
+        raise ValueError("搜索模式过深")
     if not pattern_path.parts or pattern_path.anchor or ".." in pattern_path.parts:
         raise ValueError("pattern 必须是搜索根目录下的相对模式")
     if any("**" in part and part != "**" for part in pattern_path.parts):
@@ -37,6 +40,8 @@ def checked_glob_files(
     files: dict[Path, None] = {}
     skipped: set[Path] = set()
 
+    visited = set()
+
     def inspect(path: Path) -> tuple[Path, int] | None:
         decision = check_path_permission(str(path), root=root)
         if decision.effect != "allow":
@@ -49,6 +54,9 @@ def checked_glob_files(
             return None
 
     def visit(directory: Path, index: int, ancestors: frozenset[Path]) -> None:
+        if (directory, index) in visited:
+            return
+        visited.add((directory, index))
         info = inspect(directory)
         if info is None:
             return
@@ -71,6 +79,10 @@ def checked_glob_files(
             skipped.add(directory)
             return
         for entry in entries:
+            if token:
+                token.raise_if_cancelled()
+            if len(files) >= 50000:
+                raise ValueError("候选文件超过 50000，请缩小搜索范围")
             if part != "**" and not fnmatch.fnmatch(entry.name, part):
                 continue
             # 排除目录在进入之前处理；根目录自身名称不参与判断。

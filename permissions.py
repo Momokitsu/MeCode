@@ -16,8 +16,10 @@ class PermissionDecision:
     reason: str
 
 
-def default_permission(tool_name: str) -> PermissionDecision:
+def default_permission(tool_name: str, *, is_mcp: bool = False) -> PermissionDecision:
     """供前置检查通过、且用户规则未命中时使用。"""
+    if is_mcp:
+        return PermissionDecision("ask", "外部服务独立运行，文件和网络访问不受内置工具的路径检查限制")
     if tool_name in {"read_file", "glob", "grep"}:
         return PermissionDecision(
             effect="allow",
@@ -29,6 +31,9 @@ def default_permission(tool_name: str) -> PermissionDecision:
             effect="ask",
             reason="文件写入需要用户确认",
         )
+
+    if tool_name == "delegate":
+        return PermissionDecision("ask", "子任务将独立请求模型，可能产生额外费用")
 
     if tool_name == "bash":
         return PermissionDecision(
@@ -105,6 +110,18 @@ def check_path_permission(
             reason=f"路径位于允许的项目目录之外：{resolved_target}",
         )
 
+    if custom_home := os.environ.get("MECODE_HOME"):
+        home = Path(custom_home).expanduser().resolve()
+        if home.is_relative_to(resolved_root) and resolved_target.is_relative_to(home):
+            return PermissionDecision("deny", "拒绝访问用户数据目录")
+    for item in (Path(path), resolved_target):
+        for part in item.parts[len(resolved_root.parts):]:
+            lower = part.lower().rstrip(" .")
+            if (lower in {".git", ".ssh", ".aws", ".mecode", ".gnupg", ".netrc", ".npmrc",
+                          "id_rsa", "id_ed25519", "credentials.json", ".pypirc"}
+                    or lower.startswith(".env") or lower.endswith((".pem", ".key", ".pfx"))
+                    or Path(part).is_reserved() or part.rstrip(" .") != part):
+                return PermissionDecision("deny", "拒绝访问敏感文件或特殊路径")
     return PermissionDecision(
         effect="allow",
         reason=f"路径位于允许的项目目录内：{resolved_target}",
@@ -116,6 +133,9 @@ class PermissionPathError(ValueError):
 
 
 _DANGEROUS_COMMANDS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bgit\s+(?:reset\s+--hard|clean\s+-\w*f|push\b.*(?:--force| -f\b))"), "高风险 Git 操作"),
+    (re.compile(r"\b(?:shutdown|diskpart|format\.com)\b|\brm\s+(-\w+\s+)*(?:/|~|\$home)(?:\*|\s|$)"), "高风险系统操作"),
+    (re.compile(r"\b(?:printenv|set|env)\s*(?:$|[|;&])|(?:api_key|private_key|\.env\b)"), "可能泄露凭据"),
     (
         re.compile(r"\bmkfs(?:\.[\w-]+)?\b"),
         "检测到格式化文件系统命令",
@@ -143,7 +163,7 @@ def check_bash_command(command: str) -> PermissionDecision:
         )
 
     for pattern, reason in _DANGEROUS_COMMANDS:
-        if pattern.search(command):
+        if pattern.search(command.casefold()):
             return PermissionDecision(
                 effect="deny",
                 reason=reason,

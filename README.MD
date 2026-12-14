@@ -1,42 +1,48 @@
 # MeCode
 
-从零实现的 Python 编程智能体学习项目。使用 DeepSeek，支持 OpenAI Chat Completions 和 Anthropic Messages 两种兼容协议。
+使用 Python 自行实现 Agent 循环的 Windows 终端编程助手。支持 DeepSeek 的 OpenAI Chat Completions 和 Anthropic Messages 两种兼容协议，保留流式正文、思考块、工具调用与配对结果。
 
-## 功能
+- 代码阅读、搜索、差异预览、审批写入、文件检查点、安全撤销和 Git Bash。
+- 会话恢复、上下文预算、本地摘要、按需读取长输出、项目说明与长期记忆。
+- 多个 stdio / Streamable HTTP MCP 服务、按需技能与需授权的 Hook。
+- 单层子任务、共享任务板、成员消息、独立 Git Worktree 和经确认的快进集成。
 
-- 终端多轮对话、流式输出、思考内容与完整消息历史保存。
-- Agent 自动循环调用工具，支持多个工具调用、安全工具并发和累计 Token 用量。
-- 提供 `read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash` 六个工具。
-- 支持规划模式、请求次数上限、连续未知工具上限和用户取消。
-- 文件工具受项目路径边界检查；写入、编辑需单次审批，Bash 按危险检测、精确用户规则和审批处理。
+## 安装和启动
 
-## 启动
+使用 Windows、Python 3.11.18、Git for Windows。默认 Git Bash 位于 `C:\Program Files\Git\bin\bash.exe`。在项目根目录运行以下命令。
 
 ```powershell
 conda activate MeCode
-cd E:\Dev\MeCode
-python -m pip install -r requirements.txt
-$env:DEEPSEEK_API_KEY = "你的 DeepSeek API Key"
-$env:MECODE_PROTOCOL = "openai"  # 可选 openai 或 anthropic
-python main.py
+python -m pip install .
+mecode -p /help
+$env:DEEPSEEK_API_KEY = "<在本机设置密钥>"
+$env:MECODE_PROTOCOL = "openai"  # 或 anthropic
+mecode -C E:\Dev\MeCode
 ```
 
-已验证环境为 Python 3.11.18；写入路径检查需要 `os.path.ALLOW_MISSING`。仅使用流式请求，模型名、服务地址和共用配置在 `config.py`，Git Bash 路径在 `tools/bash.py`。依赖版本固定在根目录 `requirements.txt`。
+源码运行可使用 `python -m pip install -r requirements.txt` 和 `python main.py`。默认工作区为启动目录。`mecode --resume` 恢复最近会话，`mecode -p "问题"` 非交互执行一次。模型请求可能计费。纯本地查询无需密钥。
 
-## 操作
+## 配置和交互
 
-- `/plan`：规划模式，仅允许读取和搜索，计划输出到终端。
-- `/do`：执行模式，恢复全部工具；切换本身不执行历史计划。
-- 审批时 Y 允许一次，N / Enter 拒绝；拒绝只针对当前操作，非交互终端默认拒绝需要审批的操作。
-- Esc：请求取消本轮，收尾后继续输入。
-- Ctrl+C：中断并退出；`/exit`、`/quit`、`/q` 可在输入阶段退出。
+用户配置为 `~/.mecode/config.toml`，可通过 MECODE_HOME 指定其他数据目录。项目配置为 `.mecode/config.toml`，项目说明放在根目录 `MECODE.md`。最小用户配置如下。
 
-权限根目录和 Bash 用户规则在 `config.py` 配置。当前权限检查属于应用层控制，未实现 OS 级沙箱或会话授权；单次批准不会自动保存为永久规则。
+```toml
+protocol = "openai"
+model = "deepseek-flash"
+base_url = "https://api.deepseek.com"
+window = 65536
+reserve = 4096
+```
 
-## 测试
+`/help` 查看全部命令。`/plan` 仅允许读取和搜索，`/do` 恢复执行。`/context` 查看占用，`/usage` 查看消耗，`/history` 查看会话，`/changes` 查看改动，`/undo` 申请撤销。Enter 提交，Alt+Enter 换行，Tab 补全。Esc 取消本轮，Ctrl+C 或 `/exit` 退出。
+
+MCP 默认关闭。设置 `$env:MECODE_MCP_DEMO = "1"` 后重启可申请启动本地 demo。启动与每次调用分开审批。非交互默认拒绝需要确认的操作。会话和检查点存储为本地明文。应用层权限不能隔离外部程序的文件和网络访问，请只批准可信命令。
+
+## 测试与源码学习
 
 ```powershell
-python -m unittest discover -s tests -v
+python -B -m unittest discover -s tests -v
+python -m pip check
 ```
 
-
+[源码阅读指南](docx/源码阅读指南.md) · [全部命令与配置](docx/启动配置与命令.md) · [测试与验收边界](docx/测试与验收.md) · [开发进度](docx/开发进度.md)

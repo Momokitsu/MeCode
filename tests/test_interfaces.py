@@ -159,6 +159,25 @@ class InterfaceRefactorChecks(unittest.TestCase):
         for fragment in ('中间正文', '最终正文', '模拟结果'):
             self.assertEqual(output.getvalue().count(fragment), 1)
 
+    def test_retry_only_before_stream_and_interrupt_wait(self):
+        from llm import open_stream, OpenAIAPIError
+        import threading
+        import httpx2
+        error = OpenAIAPIError("rate", httpx2.Request("POST", "https://example.invalid"), body=None)
+        error.status_code = 429
+        stream = MagicMock()
+        create = Mock(side_effect=[error, stream])
+        token = CancellationToken()
+        with open_stream(create, token) as live:
+            token.cancel()
+            for _ in range(50):
+                if live.close.called:
+                    break
+                threading.Event().wait(.01)
+            live.close.assert_called_once()
+        self.assertEqual(create.call_count, 2)
+        self.assertFalse(any(t.name == "MeCode-stream" for t in threading.enumerate()))
+
     def test_ui_retains_last_usage_on_error(self):
         report = UsageAccumulator().add(TokenUsage(10, 2, 4, 6), final=True)
         finished = []

@@ -1,9 +1,7 @@
 """编辑 UTF-8 文本文件，原文必须唯一匹配。"""
 
-import os
 from pathlib import Path
-from stat import S_IMODE
-from tempfile import NamedTemporaryFile
+from workspace import atomic_write, snapshot
 
 from conversation import ToolResult
 from cancellation import CancellationToken
@@ -27,7 +25,9 @@ def edit_file(
 
     # 解析文件链接后再替换，编辑的是链接指向的文件。
     target = target.resolve(strict=True)
-    original = target.read_bytes()
+    original = snapshot(target)
+    if original is None:
+        raise FileNotFoundError(path)
     if b"\x00" in original[:512]:
         raise ValueError("不支持编辑二进制文件")
     content = original.decode("utf-8")
@@ -47,31 +47,7 @@ def edit_file(
     # 按字节读写，保留原文件的换行符。先编码完成，避免编码错误时改动文件。
     updated = content.replace(old_string, new_string, 1)
     data = updated.encode("utf-8")
-    mode = S_IMODE(target.stat().st_mode)
-    temporary_path = None
-    try:
-        if cancel_token is not None:
-            cancel_token.raise_if_cancelled()
-
-        # 临时文件与目标放在同一个目录，写完并关闭后再原子替换目标。
-        # 即使临时写入失败，原文件也不会被截断为半份内容。
-        with NamedTemporaryFile(
-            dir=target.parent,
-            prefix=".mecode-edit-",
-            delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(data)
-
-        temporary_path.chmod(mode)
-
-        if cancel_token is not None:
-            cancel_token.raise_if_cancelled()
-
-        os.replace(temporary_path, target)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    atomic_write(target, data, expected=original, token=cancel_token)
 
     line_index = content.count("\n", 0, first_match)
     lines = updated.splitlines()

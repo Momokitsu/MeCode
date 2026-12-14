@@ -3,3 +3,8 @@ anthropic==2.11.0
 httpx2==2.16.2
 prompt-toolkit==3.0.53
 rich==14.3.4
+mcp==1.26.0
+jsonschema==4.26.0
+httpx==0.29.0
+anyio==4.16.0
+pywin32==312; sys_platform == "win32"

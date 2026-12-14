@@ -9,18 +9,16 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from threading import Event, Thread
 from time import monotonic
 
-from prompt_toolkit import Application, print_formatted_text
-from prompt_toolkit.application import get_app
-from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.filters import Condition
+from prompt_toolkit import PromptSession, print_formatted_text
+from prompt_toolkit.completion import PathCompleter, WordCompleter, merge_completers
+from prompt_toolkit.history import InMemoryHistory
+from workspace import redact
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.input import create_input
-from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import FormattedTextControl, HSplit, Layout, Window
 from prompt_toolkit.output import create_output
 from prompt_toolkit.styles import Style
-from prompt_toolkit.widgets import Frame, TextArea
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
@@ -29,6 +27,7 @@ from rich.segment import Segment, Segments
 from rich.text import Text
 
 from cancellation import CancellationToken
+from MCP.mcp_config import MCPServerConfig
 from config import ESC_POLL_INTERVAL, PROJECT_ROOT
 from conversation import (
     AgentEvent,
@@ -61,6 +60,11 @@ LOGO = (" /\\  /\\ ", "/  \\/  \\", "|      |")
 class TerminalUI:
     def __init__(self, model: str) -> None:
         self.model = model
+        self.root = PROJECT_ROOT
+        self.commands = []
+        self.status = ""
+        self.history = InMemoryHistory()
+        self.last_result = ""
         # UI 只显示模式；是否允许执行工具仍由注册入口判断。
         self.mode = AgentMode.DEFAULT
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
@@ -102,45 +106,25 @@ class TerminalUI:
         if self._output is None:
             return input(f"user [{mode_name}]: ")
 
-        def accept(buffer: Buffer) -> bool:
-            get_app().exit(result=buffer.text)
-            return False
+        keys = KeyBindings()
 
-        field = TextArea(
-            height=1,
-            multiline=False,
-            wrap_lines=False,
-            prompt=[("class:prompt", " › ")],
-            accept_handler=accept,
-        )
-        status = Window(
-            FormattedTextControl([
-                ("class:muted", "  模型 "),
-                ("class:model", self.model),
-                ("class:muted", f"  ·  {mode_name}模式  ·  /plan 规划  /do 执行  /exit 退出"),
-            ]),
-            height=1,
-            wrap_lines=False,
-        )
-        bindings = KeyBindings()
+        @keys.add("enter", eager=True)
+        def submit(event):
+            event.current_buffer.validate_and_handle()
 
-        @bindings.add("c-c")
-        def interrupt(event: KeyPressEvent) -> None:
-            event.app.exit(exception=KeyboardInterrupt())
+        @keys.add("escape", "enter")
+        def newline(event):
+            event.current_buffer.insert_text("\n")
 
-        @bindings.add("c-d", filter=Condition(lambda: not field.text))
-        def end_input(event: KeyPressEvent) -> None:
-            event.app.exit(exception=EOFError())
-
-        # 提交后收起输入框，让终端滚动区只留下对话内容。
-        app: Application[str] = Application(
-            layout=Layout(HSplit([Frame(field, title="输入"), status]), focused_element=field),
-            key_bindings=bindings,
-            erase_when_done=True,
-            output=self._output,
-            style=STYLE,
-        )
-        return app.run()
+        completion = merge_completers([
+            WordCompleter(self.commands, sentence=True, ignore_case=True),
+            PathCompleter(get_paths=lambda: [str(self.root)], expanduser=True),
+        ])
+        session = PromptSession(history=self.history, multiline=True, key_bindings=keys,
+                                completer=completion, complete_while_typing=False, output=self._output,
+                                bottom_toolbar=f"{self.model} · {mode_name} · {self.root} · {self.status}",
+                                prompt_continuation=" … ")
+        return session.prompt(" › ")
 
     def set_mode(self, mode: AgentMode) -> None:
         """入口切换模式后同步显示，不发起模型请求或修改历史。"""
@@ -263,6 +247,30 @@ class TerminalUI:
                 self._cancel_watch_stack = None
                 self._cancel_watch_token = None
 
+    def request_mcp_start(self, config: MCPServerConfig, *, cancel_token: CancellationToken) -> bool:
+        """启动外部进程单独确认，环境变量只展示名称。"""
+        cancel_token.raise_if_cancelled()
+        if self._output is None:
+            self._show_status("非交互终端，已跳过 MCP 服务")
+            return False
+        self._show_status(
+            f"申请启动 MCP 服务 {config.server_id!r}\n程序：{config.command!r}\n"
+            f"地址：{config.url!r} 认证变量：{config.bearer_env!r}\n参数：{config.args!r}\n工作目录：{str(config.cwd.resolve())!r}\n"
+            f"额外环境变量：{[*config.env, *config.env_from_host]!r}\n"
+            "服务将以当前用户权限运行，可独立访问文件和网络。工具调用仍需逐次确认。\n"
+            "[Y] 启动  [N / Enter / Esc] 跳过  [Ctrl+C] 退出"
+        )
+        return self._read_approval(cancel_token)
+
+    @contextmanager
+    def watch_mcp_start(self, token: CancellationToken) -> Iterator[None]:
+        self._show_status("正在连接 MCP 服务，Esc 跳过，Ctrl+C 退出")
+        with self._watch_cancel(token):
+            yield
+
+    def show_mcp_status(self, message: str) -> None:
+        self._show_status(f"MCP · {message}")
+
     def request_tool_approval(
         self,
         tool_name: str,
@@ -270,6 +278,8 @@ class TerminalUI:
         reason: str,
         *,
         cancel_token: CancellationToken,
+        server_id: str | None = None,
+        remote_name: str | None = None,
     ) -> bool:
         """主线程审批一次工具操作；取消和中断向上传播。"""
         cancel_token.raise_if_cancelled()
@@ -278,9 +288,16 @@ class TerminalUI:
             return False
 
         # 完整展示申请内容，不截断；repr 转义终端控制字符。
-        if tool_name == "bash":
+        if server_id is not None and remote_name is not None:
             details = (
-                f"初始工作目录：{PROJECT_ROOT}\n"
+                f"MCP 服务：{server_id!r}\n原始工具名：{remote_name!r}\n"
+                f"完整参数（转义显示）：{arguments!r}"
+            )
+        elif tool_name in {"delegate", "undo", "worktree", "delete", "session", "task"}:
+            details = f"操作 {tool_name} {arguments!r}"
+        elif tool_name == "bash":
+            details = (
+                f"初始工作目录：{self.root}\n"
                 f"命令（转义显示）：{arguments.get('command')!r}"
             )
         elif tool_name == "write_file":
@@ -313,7 +330,7 @@ class TerminalUI:
             cancel_token.raise_if_cancelled()
             # 完整内容留在终端滚动区，长内容可向上查看。
             self._show_status(
-                f"工具 {tool_name} 需要审批\n{details}\n原因：{reason!r}\n"
+                f"工具 {tool_name} 需要审批\n{details}\n原因：{redact(reason)}\n"
                 "[Y] 允许一次  [N / Enter] 拒绝  [Esc] 取消本轮  [Ctrl+C] 退出"
             )
             approved = self._read_approval(cancel_token)
@@ -399,9 +416,9 @@ class TerminalUI:
     def _show_status(self, message: str) -> None:
         """进度提示独立显示，工具参数和结果仍由工具边框展示。"""
         if self._console is None:
-            print(message, flush=True)
+            print(redact(message), flush=True)
         else:
-            self._console.print(Text(message, style="dim"))
+            self._console.print(Text(redact(message), style="dim"))
 
     def _reply_preview(self, text: str) -> Segments:
         # 按终端实际宽度渲染后再限制行数，代码折行也计入预览高度。
@@ -418,20 +435,21 @@ class TerminalUI:
         if self._output is None:
             print("assistant:", flush=True)
             return
-        self._print([("class:prompt", "› "), ("", user_text)], end="\n\n")
+        self._print([("class:prompt", "› "), ("", redact(user_text))], end="\n\n")
         self._print([("class:logo", "◆ "), ("class:brand", "MeCode")])
 
     def show_tool_execution(self, event: ToolExecuted) -> None:
         call = event.call
         result = event.result
         status = "失败" if result.is_error else "成功"
-        title = f"工具 {call.name} · {status}"
+        title = f"工具 {redact(call.name)} · {status}"
         # 仅缩短终端预览，ToolResult 中的完整内容仍用于模型请求。
-        lines = result.content.splitlines()
-        preview = "\n".join(lines[:10])
-        if len(lines) > 10:
-            preview += f"\n其余 {len(lines) - 10} 行已省略"
-        body = f"参数 {call.arguments_json}\n\n{preview}"
+        self.last_result = redact(result.content)
+        lines = self.last_result.splitlines()
+        preview = "\n".join(lines[:10])[:3000]
+        if len(lines) > 10 or len(self.last_result) > 3000:
+            preview += "\n其余输出已折叠，用 /expand 展开最近结果"
+        body = f"参数 {redact(call.arguments_json)[:1500]}\n\n{preview}"
         if self._console is None:
             print(f"\n--- {title} ---\n{body}\n--- 工具结果结束 ---\n", flush=True)
         else:

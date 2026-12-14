@@ -26,6 +26,11 @@ Thumbs.db
 
 test.md
 
-# 本地章节文档和练习文件；正式回归测试放在 tests/。
+# 保留旧版学习资料和练习文件的本地属性。
 /docx/
+/build/
+/dist/
+*.egg-info/
+/.mecode/
 /test/
+/tests/

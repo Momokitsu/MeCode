@@ -19,6 +19,7 @@ from conversation import (
     AgentMode
 )
 from tools.registry import (
+    ToolRegistry,
     execute_tool_call,
     is_tool_concurrency_safe,
 )
@@ -27,14 +28,15 @@ from tools.registry import (
 def _execute_one(
     call: ToolCall,
     cancel_token: CancellationToken,
-    mode: AgentMode = AgentMode.DEFAULT
+    mode: AgentMode = AgentMode.DEFAULT,
+    registry: ToolRegistry | None = None,
 ) -> ToolExecuted:
     """在线程中执行一次调用，将普通工具异常转换为反馈。"""
     try:
         result = execute_tool_call(
             call,
             cancel_token=cancel_token,
-            mode=mode
+            mode=mode, registry=registry,
         )
     except AgentCancelled:
         result = ToolResult(
@@ -55,7 +57,8 @@ def execute_concurrent_batch(
     *,
     cancel_token: CancellationToken,
     max_workers: int = MAX_TOOL_WORKERS,
-    mode: AgentMode = AgentMode.DEFAULT
+    mode: AgentMode = AgentMode.DEFAULT,
+    registry: ToolRegistry | None = None,
 ) -> BatchExecutionResult:
     """并发执行一个安全批次，收尾后按调用顺序返回全部结果。"""
     if type(max_workers) is not int or max_workers <= 0:
@@ -63,7 +66,7 @@ def execute_concurrent_batch(
     if batch.concurrent is not True:
         raise ValueError("batch.concurrent 必须为 True")
     for call in batch.calls:
-        if not is_tool_concurrency_safe(call.name):
+        if not is_tool_concurrency_safe(call.name, registry=registry):
             raise ValueError(f"工具 {call.name} 不能并行")
     mode = AgentMode(mode)
     calls = batch.calls
@@ -82,7 +85,7 @@ def execute_concurrent_batch(
         executor = ThreadPoolExecutor(max_workers=max_workers)
         for index, call in enumerate(calls):
             cancel_token.raise_if_cancelled()
-            future = executor.submit(_execute_one, call, cancel_token,  mode)
+            future = executor.submit(_execute_one, call, cancel_token, mode, registry)
             futures[future] = index
 
         pending = set(futures)

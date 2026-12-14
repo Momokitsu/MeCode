@@ -7,7 +7,10 @@ bash工具:
 '''
 
 
+import os
 import subprocess
+from contextlib import ExitStack
+from workspace import clean_env
 from tempfile import TemporaryFile
 from time import monotonic
 
@@ -22,7 +25,30 @@ class BashCancelled(AgentCancelled):
     """因取消停止命令，且进程树清理已经成功。"""
 
 
-def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | None = None,) -> tuple[str, int]:
+def _attach_job(process, stack):
+    """关闭作业句柄时回收持有的后代。受宿主限制时保留 taskkill 后备路径。"""
+    import win32api
+    import win32con
+    import win32job
+    import pywintypes
+    try:
+        job = win32job.CreateJobObject(None, "")
+        stack.callback(job.Close)
+        kind = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(job, kind)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, kind, limits)
+        handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, process.pid)
+        try:
+            win32job.AssignProcessToJobObject(job, handle)
+        finally:
+            handle.Close()
+    except pywintypes.error:
+        return None
+    return job
+
+
+def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | None = None, root=PROJECT_ROOT, stdin_text=None) -> tuple[str, int]:
     """执行 Bash 命令，通过临时文件收集输出。"""
     if not command.strip():
         raise ValueError("command 不能为空")
@@ -34,7 +60,10 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
 
     # 标准输出和错误输出写入同一临时文件。
     # with 结束时自动关闭文件。
-    with TemporaryFile(mode="w+b", dir=PROJECT_ROOT) as output_file:
+    with TemporaryFile(mode="w+b") as output_file, TemporaryFile() as input_file, ExitStack() as stack:
+        if stdin_text is not None:
+            input_file.write(stdin_text.encode())
+            input_file.seek(0)
         cancel_token.raise_if_cancelled() # 提前取消时不启动命令
         process = subprocess.Popen(
             [
@@ -44,8 +73,8 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
                 "-c",
                 command,
             ],
-            cwd=PROJECT_ROOT,
-            stdin=subprocess.DEVNULL,
+            cwd=root, env=clean_env(),
+            stdin=input_file if stdin_text is not None else subprocess.DEVNULL,
             stdout=output_file,
             stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
@@ -53,8 +82,11 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
         deadline = monotonic() + timeout
 
         try:
+            _attach_job(process, stack)
             while process.poll() is None:
                 cancel_token.raise_if_cancelled()
+                if os.fstat(output_file.fileno()).st_size > 8388608:
+                    raise ValueError("命令输出超过 8 MiB，已请求终止")
 
                 remaining = deadline - monotonic()
                 if remaining <= 0:
@@ -88,19 +120,15 @@ def bash(command: str, timeout: int = 30, *, cancel_token: CancellationToken | N
 
         # 进程结束后，从文件开头读取并解码输出。
         output_file.seek(0)
-        output = output_file.read().decode("utf-8", errors="replace")
+        output = output_file.read(8388609).decode("utf-8", errors="replace")
 
-    if len(output) > 10000:
-        output = (
-            output[:2000]
-            + "\n……中间输出已省略……\n"
-            + output[-8000:]
-        )
+    if len(output) >= 8388609:
+        output += "\n已达到 8 MiB 输出上限"
 
     return output, process.returncode
 
 
-def _run_bash(arguments: dict[str, object], cancel_token: CancellationToken | None = None) -> ToolResult:
+def _run_bash(arguments: dict[str, object], cancel_token: CancellationToken | None = None, root=PROJECT_ROOT) -> ToolResult:
     """校验模型参数，将执行结果或异常转换成 ToolResult。"""
     if "command" not in arguments:
         return ToolResult(content="缺少参数 command", is_error=True)
@@ -114,7 +142,7 @@ def _run_bash(arguments: dict[str, object], cancel_token: CancellationToken | No
         return ToolResult(content="参数 timeout 需为整数", is_error=True)
 
     try:
-        output, exit_code = bash(command, timeout=timeout, cancel_token=cancel_token)
+        output, exit_code = bash(command, timeout=timeout, cancel_token=cancel_token, root=root)
     except subprocess.TimeoutExpired:
         return ToolResult(
             content=f"命令执行超过 {timeout} 秒，已请求结束进程树",
@@ -138,7 +166,8 @@ def _terminate_process_tree(
     """结束本次命令的进程树并回收主进程；失败时抛出 OSError。"""
     try:
         cleanup = subprocess.run(
-            ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+            [os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe"), "/PID", str(process.pid), "/T", "/F"],
+            env=clean_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=BASH_CLEANUP_TIMEOUT,
@@ -163,7 +192,7 @@ TOOL = {
         "command 使用 Bash 语法，而不是 PowerShell 语法。"
         "timeout 默认 30 秒，允许 1～600 秒；超时会尝试清理进程树，清理失败会报告错误。"
         "返回合并的标准输出、错误输出和退出码，非零退出码需要结合输出判断。"
-        "输出超过 10000 字符时保留前 2000 和后 8000 字符。"
+        "大量输出请过滤或分页，超过 8 MiB 可能被终止。"
     ),
     "input_schema": {
         "type": "object",

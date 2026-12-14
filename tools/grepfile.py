@@ -16,6 +16,7 @@
 '''
 
 import re
+from time import monotonic
 from pathlib import Path
 
 from conversation import ToolResult
@@ -25,7 +26,7 @@ from permissions import check_path_permission, PermissionPathError
 from .file_search import checked_glob_files
 
 
-def grep_file(path: str, pattern: str) -> list[str]:
+def grep_file(path: str, pattern: str, *, root=None, token=None) -> list[str]:
     '''
         path: 文件的绝对路径。
         pattern: 正则表达式，例如 def  查找函数定义所在行。
@@ -35,7 +36,7 @@ def grep_file(path: str, pattern: str) -> list[str]:
     if not target.is_absolute():
         raise ValueError("文件路径必须为绝对路径")
 
-    decision = check_path_permission(str(target), root=PERMISSION_ROOT)
+    decision = check_path_permission(str(target), root=root or PERMISSION_ROOT)
     if decision.effect != "allow":
         raise PermissionPathError(decision.reason)
 
@@ -48,7 +49,13 @@ def grep_file(path: str, pattern: str) -> list[str]:
 
     matches: list[str] = []
     with open(target, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f, start=1):
+        i = 0
+        while line := f.readline(65537):
+            i += 1
+            if len(line) > 65536:
+                raise ValueError("存在超过 65536 字符的行，请缩小搜索范围")
+            if token:
+                token.raise_if_cancelled()
             line = line.rstrip("\r\n")
             if pat.search(line):
                 matches.append(f"{target}:{i}:{line}")
@@ -58,7 +65,7 @@ def grep_file(path: str, pattern: str) -> list[str]:
     return matches
 
 
-def grep(pattern: str, path: str | None = None, include: str = "**/*") -> str:
+def grep(pattern: str, path: str | None = None, include: str = "**/*", *, root=None, token=None) -> str:
     '''
         pattern: 搜索内容的正则表达式
         path: 绝对文件或目录路径，省略时用项目根目录
@@ -71,29 +78,29 @@ def grep(pattern: str, path: str | None = None, include: str = "**/*") -> str:
 
     re.compile(pattern)
     if path is None:
-        target = PROJECT_ROOT
+        target = root or PROJECT_ROOT
     else:
         target = Path(path)
 
     if not target.is_absolute():
         raise ValueError("文件路径必须为绝对路径")
-    decision = check_path_permission(str(target), root=PERMISSION_ROOT)
+    decision = check_path_permission(str(target), root=root or PERMISSION_ROOT)
     if decision.effect != "allow":
         raise PermissionPathError(decision.reason)
 
     results = []
     skipped = 0
     if target.is_file():
-        results = grep_file(str(target), pattern)
+        results = grep_file(str(target), pattern, root=root, token=token)
     elif target.is_dir():
-        candidates, skipped = checked_glob_files(target, include, root=PERMISSION_ROOT)
+        candidates, skipped = checked_glob_files(target, include, root=root or PERMISSION_ROOT, token=token)
         for candidate in candidates:
             if len(results) >= 100:
                 break
 
             try:
-                matches = grep_file(str(candidate), pattern)
-            except PermissionPathError:
+                matches = grep_file(str(candidate), pattern, root=root, token=token)
+            except (PermissionPathError, UnicodeError, OSError):
                 skipped += 1
                 continue
             for line in matches:
@@ -111,7 +118,49 @@ def grep(pattern: str, path: str | None = None, include: str = "**/*") -> str:
     return "\n".join(results)
 
 
-def _run_grep(arguments: dict[str, object], cancel_token: CancellationToken | None = None,) -> ToolResult:
+def _bounded_search(pattern, path, include, root, token, timeout=30):
+    """复杂正则独立执行，避免回溯长期占用 GIL。取消和超时都回收子进程。"""
+    from subprocess import Popen, DEVNULL, TimeoutExpired
+    import sys
+    import os
+    import json
+    from tempfile import TemporaryFile
+    from workspace import clean_env
+    script = ("import sys,json;sys.path.insert(0,sys.argv[1]);"
+              "from tools.grepfile import grep,Path;"
+              "p,s,i,r=json.load(sys.stdin);"
+              "print(grep(p,s,i,root=Path(r)),end='')")
+    with TemporaryFile() as input_file, TemporaryFile() as output:
+        input_file.write(json.dumps([pattern, path, include, str(root)]).encode())
+        input_file.seek(0)
+        env = clean_env()
+        if "MECODE_HOME" in os.environ:
+            env["MECODE_HOME"] = str(Path(os.environ["MECODE_HOME"]).expanduser().resolve())
+        proc = Popen([sys.executable, "-I", "-B", "-X", "utf8", "-c", script,
+                      str(Path(__file__).resolve().parents[1])], env=env, cwd=root,
+                     stdin=input_file, stdout=output, stderr=DEVNULL)
+        try:
+            deadline = monotonic() + timeout
+            while proc.poll() is None:
+                if token:
+                    token.raise_if_cancelled()
+                if monotonic() >= deadline:
+                    raise ValueError("正则搜索超时，请简化表达式")
+                try:
+                    proc.wait(.05)
+                except TimeoutExpired:
+                    continue
+            if proc.returncode:
+                raise ValueError("搜索失败，请检查路径、编码与表达式")
+            output.seek(0)
+            return output.read(8388608).decode("utf-8", errors="replace")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+def _run_grep(arguments: dict[str, object], cancel_token: CancellationToken | None = None, root=None) -> ToolResult:
     if "pattern" not in arguments:
         return ToolResult(content="缺少参数 pattern", is_error=True)
 
@@ -127,7 +176,11 @@ def _run_grep(arguments: dict[str, object], cancel_token: CancellationToken | No
         return ToolResult(content="参数 include 需为字符串", is_error=True)
 
     try:
-        content = grep(pattern, path, include)
+        re.compile(pattern)
+        if root and re.escape(pattern) != pattern:
+            content = _bounded_search(pattern, path, include, root, cancel_token)
+        else:
+            content = grep(pattern, path, include, root=root, token=cancel_token)
     except PermissionPathError as exc:
         return ToolResult(content=str(exc), is_error=True, error_kind="permission_denied")
     except (OSError, ValueError, re.error) as exc:

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mecode-terminal"
+version = "0.2.0"
+description = "Python 终端编程智能体"
+requires-python = ">=3.11.18"
+dynamic = ["dependencies"]
+
+[project.scripts]
+mecode = "mecode_runtime.launcher:run"
+
+[tool.setuptools]
+packages = ["mecode_runtime", "mecode_runtime.tools", "mecode_runtime.MCP"]
+package-dir = {mecode_runtime = "."}
+include-package-data = false
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}

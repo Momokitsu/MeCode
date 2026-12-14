@@ -3,8 +3,9 @@
 from pathlib import Path
 
 
-# 根据代码所在位置确定根目录，启动程序的终端目录不会改变这个值。
-PROJECT_ROOT = Path(__file__).resolve().parent
+# 安装路径仅用于程序资源。实际会话由 Settings 指定工作区。
+INSTALL_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = Path.cwd().resolve()
 
 
 # 两种协议使用相同的模型和服务地址。
@@ -61,3 +62,9 @@ PERMISSION_ROOT = PROJECT_ROOT
 
 # Bash 规则按完整命令匹配，例如 ("deny", "git push --force")。
 BASH_PERMISSION_RULES: tuple[tuple[str, str], ...] = ()
+
+
+# MCP 配置
+MCP_STARTUP_TIMEOUT = 30.0
+MCP_CALL_TIMEOUT = 30.0
+MCP_CLOSE_TIMEOUT = 10.0

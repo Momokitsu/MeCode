@@ -14,13 +14,12 @@
 '''
 
 from pathlib import Path
-from itertools import islice
 
 from conversation import ToolResult
 from cancellation import CancellationToken
 
 
-def read_file(path: str, offset: int = 0, limit: int = 200) -> str:
+def read_file(path: str, offset: int = 0, limit: int = 200, *, token=None) -> str:
     '''
         path: 文件的绝对路径
         offset: 偏移量跳过多少行，默认 0, 从第一行开始。
@@ -47,8 +46,21 @@ def read_file(path: str, offset: int = 0, limit: int = 200) -> str:
 
     numbered = []
     with open(target, "r", encoding="utf-8") as f:
-        lines = islice(f, offset, offset + limit)
-        for i, line in enumerate(lines, start=offset + 1):
+        size = 0
+        for i in range(1, offset + limit + 1):
+            if token:
+                token.raise_if_cancelled()
+            line = f.readline(1048577)
+            if not line:
+                break
+            if len(line) > 1048576:
+                raise ValueError("单行超过 1 MiB 字符")
+            if i <= offset:
+                continue
+            size += len(line)
+            if size > 2000000:
+                numbered.append(f"读取上限，请从 offset={i-1} 继续")
+                break
             line = line.rstrip("\r\n")
             numbered.append(f"{i}\t{line}")
 
@@ -71,7 +83,7 @@ def _run_read_file(arguments: dict[str, object], cancel_token: CancellationToken
         return ToolResult(content="参数 limit 需为整数", is_error=True)
 
     try:
-        content = read_file(path, offset=offset, limit=limit)
+        content = read_file(path, offset=offset, limit=limit, token=cancel_token)
     except (OSError, ValueError) as exc:
         return ToolResult(content=str(exc), is_error=True)
 

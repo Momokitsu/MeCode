@@ -15,6 +15,10 @@ class CancellationToken:
         """发出取消请求；重复调用也安全。"""
         self._event.set()
 
+    def wait(self, seconds: float) -> bool:
+        """退避和等待子任务期间也能立即观察取消。"""
+        return self._event.wait(seconds)
+
     @property
     def is_cancelled(self) -> bool:
         return self._event.is_set()

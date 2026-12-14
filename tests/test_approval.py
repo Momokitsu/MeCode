@@ -1,5 +1,6 @@
 """离线审批回归：模拟 SDK、键盘和工具，不请求 API 或运行 Bash。"""
 
+import tempfile
 import io
 import json
 import sys
@@ -199,7 +200,8 @@ class ApprovalChecks(unittest.TestCase):
         ui._output = None
         ui._console = None
         run = Mock(return_value=ToolResult('bash mock'))
-        with patch.object(main.os, 'environ', {}), patch.object(main, 'create_client', return_value=client), patch.object(main, 'TerminalUI', return_value=ui), patch.object(ui, 'read_input', side_effect=['执行模拟命令', '/exit']), patch.object(ui, 'request_tool_approval', return_value=True) as approval, patch.object(main, 'detect_session_environment', return_value={}), patch.object(main, 'render_session_environment', return_value='mock'), patch.object(agent, 'detect_environment', return_value={}), patch.object(agent, 'render_environment_context', return_value='mock'), patch.object(registry, 'BASH_PERMISSION_RULES', ()), patch.object(main, 'BASH_PERMISSION_RULES', ()), patch.dict(registry.TOOLS['bash'], execute=run), redirect_stdout(io.StringIO()):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        with patch.object(main.os, 'environ', {"MECODE_HOME": home}), patch.object(main, 'create_client', return_value=client), patch.object(main, 'TerminalUI', return_value=ui), patch.object(ui, 'read_input', side_effect=['执行模拟命令', '/exit']), patch.object(ui, 'request_tool_approval', return_value=True) as approval, patch.object(main, 'detect_session_environment', return_value={}), patch.object(main, 'render_session_environment', return_value='mock'), patch.object(agent, 'detect_environment', return_value={}), patch.object(agent, 'render_environment_context', return_value='mock'), patch.object(registry, 'BASH_PERMISSION_RULES', ()), patch.object(main, 'BASH_PERMISSION_RULES', ()), patch.dict(registry.TOOLS['bash'], execute=run), redirect_stdout(io.StringIO()):
             self.assertEqual(main.main(), 0)
         approval.assert_called_once()
         self.assertIsInstance(approval.call_args.kwargs['cancel_token'], CancellationToken)

@@ -12,6 +12,7 @@
 '''
 
 from pathlib import Path
+from workspace import atomic_write, snapshot
 from conversation import ToolResult
 from cancellation import CancellationToken
 
@@ -42,7 +43,8 @@ def write_file(
     if cancel_token is not None:
         cancel_token.raise_if_cancelled()
 
-    bytes_written = target.write_bytes(data)
+    atomic_write(target, data, expected=snapshot(target), token=cancel_token)
+    bytes_written = len(data)
 
     return f"成功写入 {bytes_written} 字节到 {target}"
 

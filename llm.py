@@ -1,6 +1,8 @@
 '''向 DeepSeek 发送对话请求并提取回复文本。'''
 
 import json
+from contextlib import contextmanager
+from threading import Thread, Event
 from collections.abc import Generator, Iterator
 
 from anthropic import (
@@ -38,15 +40,58 @@ class AnthropicClientError(LLMError):
     pass
 
 
+@contextmanager
+def open_stream(create, token, **kwargs):
+    """仅在取得流之前重试一次明确的限流或暂时不可用。绝不重放半条流。"""
+    for attempt in range(2):
+        token.raise_if_cancelled()
+        try:
+            manager = create(**kwargs)
+            break
+        except (OpenAIAPIError, AnthropicAPIError) as exc:
+            if getattr(exc, "status_code", None) not in (429, 503) or attempt:
+                if getattr(exc, "status_code", None) == 429:
+                    raise LLMError("服务限流，请稍后再试") from exc
+                raise
+            token.wait(.5)
+
+    with manager as stream:
+        # 同步 SDK 在 next() 内可能阻塞。尝试关闭流，底层连接仍有读取超时兜底。
+        done = Event()
+
+        def watch():
+            while not done.wait(.05):
+                if token.is_cancelled:
+                    try:
+                        stream.close()
+                    except Exception:
+                        return
+                    return
+
+        listener = Thread(target=watch, name="MeCode-stream")
+        listener.start()
+        try:
+            yield stream
+        except Exception:
+            token.raise_if_cancelled()
+            raise
+        finally:
+            done.set()
+            listener.join()
+
+
 class OpenAIClient:
-    def __init__(self, api_key: str | None) -> None:
-        self.model = MODEL_NAME
+    def __init__(self, api_key: str | None, settings=None) -> None:
+        self.model = settings.model if settings else MODEL_NAME
+        self.settings = settings
+        options = dict(timeout=settings.timeout, max_retries=0) if settings else {}
+        base = settings.base_url if settings else DEEPSEEK_BASE_URL
         api_key = (api_key or "").strip()
         if not api_key:
             raise OpenAIClientError("请先设置环境变量 DEEPSEEK_API_KEY。")
         self.client = OpenAI(
             api_key=api_key,
-            base_url=DEEPSEEK_BASE_URL,
+            base_url=base, **options,
         )
 
 
@@ -70,13 +115,15 @@ class OpenAIClient:
 
         try:
             cancel_token.raise_if_cancelled()
-            with self.client.chat.completions.create(
+            settings = getattr(self, "settings", None)
+            with open_stream(self.client.chat.completions.create, cancel_token,
+                max_tokens=settings.reserve if settings else 4096,
                 model=self.model,
                 messages=messages,
                 tools=tools if tools is not None else omit,
                 stream=True,
-                reasoning_effort="medium",
-                extra_body={"thinking": {"type": "enabled"}}
+                reasoning_effort="medium" if not settings or settings.thinking else omit,
+                extra_body={"thinking": {"type": "enabled"}} if not settings or settings.thinking else {}
             ) as stream:
                 chunks = iter(stream)
                 while True:
@@ -137,10 +184,10 @@ class OpenAIClient:
 
         except OpenAIAuthenticationError as exc:
             raise OpenAIClientError("DeepSeek 认证失败，请检查 DEEPSEEK_API_KEY。") from exc
-        except OpenAIAPITimeoutError as exc:
+        except (OpenAIAPITimeoutError, ReadTimeout) as exc:
             cancel_token.raise_if_cancelled()
             raise OpenAIClientError("DeepSeek 请求超时，请重试。") from exc
-        except OpenAIAPIConnectionError as exc:
+        except (OpenAIAPIConnectionError, TransportError) as exc:
             cancel_token.raise_if_cancelled()
             raise OpenAIClientError("无法连接 DeepSeek，请检查网络或代理设置。") from exc
         except OpenAIAPIError as exc:
@@ -183,14 +230,17 @@ class OpenAIClient:
 
 
 class AnthropicClient:
-    def __init__(self, api_key: str | None) -> None:
-        self.model = MODEL_NAME
+    def __init__(self, api_key: str | None, settings=None) -> None:
+        self.model = settings.model if settings else MODEL_NAME
+        self.settings = settings
+        options = dict(timeout=settings.timeout, max_retries=0) if settings else {}
+        base = settings.base_url if settings else DEEPSEEK_BASE_URL
         api_key = (api_key or "").strip()
         if not api_key:
             raise AnthropicClientError("请先设置环境变量 DEEPSEEK_API_KEY。")
         self.client = Anthropic(
             api_key=api_key,
-            base_url=f"{DEEPSEEK_BASE_URL.rstrip('/')}/anthropic",
+            base_url=f"{base.rstrip('/')}/anthropic", **options,
         )
 
     def stream_message(
@@ -245,17 +295,18 @@ class AnthropicClient:
         try:
             # 提前取消时不创建请求；AgentCancelled 不转换为协议错误。
             cancel_token.raise_if_cancelled()
-            with self.client.messages.create(
+            settings = getattr(self, "settings", None)
+            with open_stream(self.client.messages.create, cancel_token,
                 model=self.model,
                 messages=messages,
                 # 系统提示词作为请求参数发送，不插入或修改对话历史。
                 # 未提供系统提示词时，省略该请求字段。
                 system=system_prompt if system_prompt is not None else anthropic_omit,
                 stream=True,
-                max_tokens=2048,
+                max_tokens=settings.reserve if settings else 2048,
                 tools=tools if tools is not None else anthropic_omit,
                 # Anthropic SDK 需要 budget_tokens，DeepSeek 只读取思考模式的开关。
-                thinking={"type": "enabled", "budget_tokens": 1024} if tools is not None else anthropic_omit,
+                thinking={"type": "enabled", "budget_tokens": 1024} if tools is not None and (not settings or settings.thinking) else anthropic_omit,
             ) as stream:
                 events = iter(stream)
                 while True:
@@ -366,10 +417,10 @@ class AnthropicClient:
         )
 
 
-def create_client(api_key: str | None, protocol="openai") -> OpenAIClient | AnthropicClient:
+def create_client(api_key: str | None, protocol="openai", settings=None) -> OpenAIClient | AnthropicClient:
     if protocol == "openai":
-        return OpenAIClient(api_key)
+        return OpenAIClient(api_key, settings)
     if protocol == "anthropic":
-        return AnthropicClient(api_key)
+        return AnthropicClient(api_key, settings)
 
     raise LLMError(f"不支持的协议: {protocol}")

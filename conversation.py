@@ -44,7 +44,11 @@ class ToolResult:
     content: str       # 返回给模型的文本内容
     is_error: bool = False # 标记为错误结果
 
-    error_kind: Literal["unknown_tool", "mode_denied", "permission_denied"] | None = None
+    error_kind: Literal[
+        "unknown_tool", "mode_denied", "permission_denied", "invalid_arguments",
+        "tool_unavailable", "mcp_tool_error", "mcp_protocol_error",
+        "mcp_connection_error", "mcp_timeout", "unsupported_content", "cancelled",
+    ] | None = None
 
 @dataclass
 class ToolCall:
