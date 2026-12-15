@@ -20,7 +20,32 @@ $env:MECODE_PROTOCOL = "openai"  # 或 anthropic
 mecode -C E:\Dev\MeCode
 ```
 
-源码运行可使用 `python -m pip install -r requirements.txt` 和 `python main.py`。默认工作区为启动目录。`mecode --resume` 恢复最近会话，`mecode -p "问题"` 非交互执行一次。模型请求可能计费。纯本地查询无需密钥。
+源码运行可使用 `python -m pip install -r requirements.txt`，然后运行 `python main.py` 或 `python -m mecode`。默认工作区为启动目录。`mecode --resume` 恢复最近会话，`mecode -p "问题"` 非交互执行一次。模型请求可能计费。纯本地查询无需密钥。
+
+从旧版升级时，重新运行 `python -m pip install .` 更新命令入口。引用内部模块的脚本需要改用包路径，例如 `from mecode.core.agent import stream_agent_turn`。手动配置过演示服务时，把脚本路径改为 `mecode/MCP/demo_server.py`。
+
+## 源码结构
+
+```text
+main.py                 源码启动入口
+mecode/
+├── cli/                参数、会话切换、斜杠命令、终端界面
+├── core/               Agent 循环、消息与事件、提示词、取消
+├── models/             模型连接、SDK 客户端和协议适配
+├── session/            历史快照、上下文预算、长结果分页
+├── tools/              工具注册、执行、搜索、文件变更与撤销
+├── MCP/                服务连接、工具适配、演示服务
+├── extensions/         记忆、技能、Hook
+├── team/               任务调度、子任务执行、Git 工作树
+├── config.py           默认常量
+├── settings.py         用户、项目、环境变量和命令行配置
+├── permissions.py      文件与命令权限
+├── security.py         脱敏、子进程环境和端点检查
+└── storage.py          原子写入与 JSON 读写
+tests/                  离线回归和 MCP 测试夹具
+```
+
+从 [cli/app.py](mecode/cli/app.py) 的 `_chat` 开始跟踪一次输入。[commands.execute](mecode/cli/commands.py) 处理本地命令，把需要模型回答的文本交给 [stream_agent_turn](mecode/core/agent.py)。模型发起工具调用后，[ToolRegistry](mecode/tools/registry.py) 负责查找和权限检查。`ToolRound.messages` 按原始调用顺序配对结果，供下一次请求和 [会话恢复](mecode/session/history.py) 使用。
 
 ## 配置和交互
 
@@ -38,11 +63,9 @@ reserve = 4096
 
 MCP 默认关闭。设置 `$env:MECODE_MCP_DEMO = "1"` 后重启可申请启动本地 demo。启动与每次调用分开审批。非交互默认拒绝需要确认的操作。会话和检查点存储为本地明文。应用层权限不能隔离外部程序的文件和网络访问，请只批准可信命令。
 
-## 测试与源码学习
+## 测试与源码
 
 ```powershell
 python -B -m unittest discover -s tests -v
 python -m pip check
 ```
-
-[源码阅读指南](docx/源码阅读指南.md) · [全部命令与配置](docx/启动配置与命令.md) · [测试与验收边界](docx/测试与验收.md) · [开发进度](docx/开发进度.md)

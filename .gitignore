@@ -33,4 +33,8 @@ test.md
 *.egg-info/
 /.mecode/
 /test/
-/tests/
+/tests/*
+!/tests/test_*.py
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/mcp_server.py
