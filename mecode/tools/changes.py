@@ -27,7 +27,8 @@ class Changes:
     """检查点只记录内置写操作，绝不使用 Git reset 恢复工作区。"""
 
     def __init__(self, root: Path, folder: Path):
-        self.root = root
+        # 写入目标已经解析为长路径，生成相对路径时根目录也要使用同一种形式。
+        self.root = root.resolve(strict=True)
         self.file = folder / "changes.json"
         self.records = load_json(self.file, [])
         self.versions = folder / "versions.json"

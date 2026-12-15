@@ -24,7 +24,7 @@ def write_file(
     *,
     cancel_token: CancellationToken | None = None,
 ) -> str:
-    """
+    r"""
     path: 目标文件的绝对路径。
     content: 要写入的完整文本。已有文件会被覆盖，空字符串会清空文件。
     返回: 确认文字，例如 成功写入 6 字节到 E:\Dev\MeCode\note.txt。

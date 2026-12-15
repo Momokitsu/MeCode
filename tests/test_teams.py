@@ -34,7 +34,8 @@ class Model:
 
 class TeamTests(unittest.TestCase):
     def setUp(self):
-        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # 与 Settings.read 一致，先展开 Windows 临时目录的短名称，再检查工作树链接。
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve(strict=True)
         root = base / "repo"
         root.mkdir()
         self.cfg = Settings(root, base / "data")

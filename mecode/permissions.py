@@ -80,6 +80,13 @@ def resolve_permission_target(path: str, *, allow_missing: bool) -> Path:
     return Path(resolved)
 
 
+def _is_reserved(part: str) -> bool:
+    """兼容 Python 3.11、3.12 和新版 Windows 保留名检查。"""
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(part)
+    return Path(part).is_reserved()
+
+
 def check_path_permission(
     path: str,
     *,
@@ -136,7 +143,7 @@ def check_path_permission(
                 }
                 or lower.startswith(".env")
                 or lower.endswith((".pem", ".key", ".pfx"))
-                or Path(part).is_reserved()
+                or _is_reserved(part)
                 or part.rstrip(" .") != part
             ):
                 return PermissionDecision("deny", "拒绝访问敏感文件或特殊路径")

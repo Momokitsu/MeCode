@@ -261,7 +261,8 @@ class MCPRuntimeTests(unittest.TestCase):
             env["MECODE_TEST_EXPLICIT"] = "changed"
             runtime.start()
             result = json.loads(runtime.call_tool("context", {}).content)
-        self.assertEqual(Path(result["cwd"]), self.root)
+        # Windows 子进程的 cwd 可能展开了父进程提供的 8.3 短路径。
+        self.assertTrue(self.root.samefile(result["cwd"]), result["cwd"])
         self.assertEqual(result["explicit"], "original")
         self.assertEqual(result["host"], "copied")
         self.assertIsNone(result["private"])
